@@ -29,7 +29,7 @@ def plot_trials(weights,
                 show_side_lobes=False,
                 show_transition_width=False,
                 show_phase_wrapping=False,
-                show_polar_plot=False,
+                show_polar=False,
                 vlines=None
     ):
     """Plot the gain pattern in the horizontal plane and phases of each antenna.
@@ -461,7 +461,7 @@ def main():
     print("{}Number of Trials: {}{}".format(GREEN,RESET,num_trials))
 
     for freq in freqs:
-        print("Frequency: {:.3f} MHz".format(freq * 1e-6))
+        print("Current Frequency: {:.3f} MHz".format(freq * 1e-6))
         el_factor = np.load(args.antenna_pattern)
         interp_data = np.interp(azimuths, el_factor['az'] - 90,
                                 el_factor['data'][70])  # 70 is the colatitude, in degrees
@@ -471,10 +471,13 @@ def main():
         best_penalties = []
         perfect = False
         for ripple in ripples:
+            print("Current Ripple: {:.3f} dB".format(ripple))
             if perfect:
                 break
             for sidelobe in sidelobe_levels:
+                print("Current Side Lobe: {:.3f} dB".format(sidelobe))
                 for width in transition_widths:
+                    print("Current Transition Width: {:.3f} dB".format(width))
                     weights = []
                     penalties = []
                     for trial in range(num_trials):
