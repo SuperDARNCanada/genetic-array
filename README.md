@@ -30,7 +30,7 @@ The top-level groups for this file are the frequencies in kHz that have been opt
 * **grid**: The azimuthal grid accompanying **array_factor**, in degrees, with shape `[num_points]`.
 
 
-![scoring criteria](genetic_criteria.png)
+![scoring criteria](example_plots/genetic_criteria.png)
 
 
 ## Workflow for generating a wide-beam configuration
@@ -61,4 +61,4 @@ The workflow to generate a new wide-beam pattern will go something like this:
      into account that the receiver beams may be skewed if not all antenna paths are functional, i.e. it assumes that all
      receiver beamforming is nominal.**
 
-![Trial plots](Genetic_Solutions_12.000MHz_5.0ripple_-20.0sidelobe_5.0width_16antennas.png)
+![Trial plots](example_plots/Genetic_Solutions_12.000MHz_5.0ripple_-20.0sidelobe_5.0width_16antennas.png)
