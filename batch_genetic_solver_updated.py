@@ -409,6 +409,9 @@ def main():
     parser.add_argument('-psw', '--plot-show-phase-wrapping', action="store_true", help='show phase wrapping in phase plots')
     parser.add_argument('-psp', '--plot-show-polar', action="store_true", help='show a polar plot of gain and angle')
 
+    # Add optional argument for printing output file to terminal (hdf5/h5py file)
+    parser.add_argument('-i', '--inspect-h5', action="store_true", help='print the entire contents of the output hdf5 file to terminal')
+
     # Add mandatory arguments
     parser.add_argument('antenna_pattern', type=str, help='.npz file with antenna pattern data')
     parser.add_argument('outdir', type=str, help='directory to put results and plots in')
@@ -624,13 +627,25 @@ def main():
                 g.attrs["transition_width"] = width
                 g.attrs["fov_width"] = right_bound - left_bound
 
-                # Slice index 'i' from your flat output lists/arrays
-                g.create_dataset("complex_phases", data=best_weights[i])
-                g.create_dataset("phases_deg", data=best_weights_deg[i])
-                g.create_dataset("antenna_mags", data=np.abs(best_weights[i]))
-                g.create_dataset("penalties", data=best_penalties[i])
-                g.create_dataset("array_factor", data=np.array(gains[i]))
-                g.create_dataset("grid", data=azimuths)
+                # Slice index 'i' from flat output lists/arrays
+                ds = g.create_dataset("complex_phases", data=best_weights[i])
+                ds.attrs["description"] = "Best complex weights for each antenna, in the order of antenna index."
+                ds.attrs["units"] = "Complex numbers (magnitude and phase)"
+                ds = g.create_dataset("phases_deg", data=best_weights_deg[i])
+                ds.attrs["description"] = "Best phase values for each antenna in degrees."
+                ds.attrs["units"] = "Degrees"
+                ds = g.create_dataset("antenna_mags", data=np.abs(best_weights[i]))
+                ds.attrs["description"] = "Best magnitude values for each antenna."
+                ds.attrs["units"] = "Linear"
+                ds = g.create_dataset("penalties", data=best_penalties[i])
+                ds.attrs["description"] = "Best penalty values for this solution."
+                ds.attrs["units"] = "Dimensionless"
+                ds = g.create_dataset("array_factor", data=np.array(gains[i]))
+                ds.attrs["description"] = "Array factor values for each azimuth angle."
+                ds.attrs["units"] = "Dimensionless"
+                ds = g.create_dataset("grid", data=azimuths)
+                ds.attrs["description"] = "Azimuth angles for the grid."
+                ds.attrs["units"] = "Degrees"
 
         # Plot the results for this configuration
         title = '{:.3f} MHz'.format(freq * 1e-6)
@@ -644,6 +659,9 @@ def main():
                                         show_phase_wrapping=args.plot_show_phase_wrapping,
                                         show_polar=args.plot_show_polar,
                                         vlines=vlines)
+
+    # If the user requested to inspect the HDF5 file, print its contents
+    if args.inspect_h5:
         inspect_h5(outfile)
 
 def inspect_h5(filepath):
@@ -652,15 +670,28 @@ def inspect_h5(filepath):
         indent = "    " * name.count("/")
 
         if isinstance(obj, h5py.Group):
-            print(f"{indent}📁 Group: /{name}")
+            print(f"{indent}{RED}Group:{RESET} /{name}")
+            # Print group description if present
+            if "description" in obj.attrs:
+                print(f"{indent}   {BLUE}Description:{RESET} {obj.attrs['description']}")
+
         elif isinstance(obj, h5py.Dataset):
+            # Format units inline if available (e.g., "[dB]")
+            units = obj.attrs.get("units", "")
+            unit_str = f" [{units}]" if units else ""
+
             print(
-                f"{indent}📄 Dataset: {GREEN}/{name}{RESET} | Shape: {obj.shape} | Dtype: {obj.dtype}"
+                f"{indent}{RED}Dataset:{RESET} {GREEN}/{name}{RESET}{unit_str} | Shape: {obj.shape} | Dtype: {obj.dtype}"
             )
 
-        # Print any attributes attached to this group or dataset
+            # Print description prominently right below the dataset header
+            if "description" in obj.attrs:
+                print(f"{indent}   {BLUE}Description:{RESET} {obj.attrs['description']}")
+
+        # Print any remaining attributes (skipping description & units so they don't print twice)
         for key, val in obj.attrs.items():
-            print(f"{indent}   @ {GREEN}{key}{RESET}: {val}")
+            if key not in ("description", "units"):
+                print(f"{indent}   @ {GREEN}{key}{RESET}: {val}")
 
         # Print the actual array values if it's a dataset
         if isinstance(obj, h5py.Dataset):
@@ -677,6 +708,7 @@ def inspect_h5(filepath):
 
         # 2. Walk through every group and dataset in the file
         f.visititems(print_node)
+
 
 if __name__ == '__main__':
     main()
