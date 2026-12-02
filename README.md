@@ -20,7 +20,7 @@ The figure below outlines the criteria, namely **passband ripple**, **sidelobe l
 `batch_genetic_solver.py` will iterate through various sidelobe levels, passband ripples, and transition widths, generating the best possible far-field patterns for each combination. A `.png` plot is created for each combination, with the results from each trial run displayed.
 Note that it may not be possible to perfectly satisfy the criteria. The results are stored in a file `results.hdf5` in the specified directory. 
 
-The top-level groups for this file are the zero-padded frequencies in kHz that have been optimized for (e.g., `02400`). Within each frequency group, nested sub-groups are organized by parameter combination (`rip{ripple}_sl{sidelobe}_tw{width}`), with the scalar input parameters (`fov_width`, `ripple`, `sidelobe`, and `transition_width`) stored as HDF5 attributes (`attrs`) on each sub-group. Inside each parameter combination sub-group, there are six datasets (each tagged with `description` and `units` attributes):
+The top-level groups for this file are the frequencies in kHz that have been optimized for (e.g., `12000`). Within each frequency group, nested sub-groups are organized by parameter combination (`rip{ripple}_sl{sidelobe}_tw{width}`), with the scalar input parameters (`fov_width`, `ripple`, `sidelobe`, and `transition_width`) stored as HDF5 attributes (`attrs`) on each sub-group. Inside each parameter combination sub-group, there are six datasets (each tagged with `description` and `units` attributes):
 
 * **penalties**: The score that each solution received, with a lower score being better. Score is related to the area of the far-field pattern within the *forbidden* regions. The shape of this array is `[num_trials]`.
 * **phases_deg**: The relative phase of each antenna, in degrees. The shape of this array is `[num_trials, num_antennas]`.
@@ -36,15 +36,16 @@ The top-level groups for this file are the zero-padded frequencies in kHz that h
 ## Workflow for generating a wide-beam configuration
 
 The workflow to generate a new wide-beam pattern will go something like this:
-1. Get data for the antenna radiation pattern from NEC (I've included a file in the repo with this data for 12 MHz, called `antenna_factor_12000khz.npz`)
+1. Get data for the antenna radiation pattern from NEC or xnec2c (I've included a file in the repo with this data for 12 MHz in the npz_files folder, called `antenna_factor_12000khz.npz`)
 2. Run the script `batch_genetic_solver.py` with the arguments for your desired wide-beam configuration 
-   (I've tried it out with `python3 batch_genetic_solver.py --spacing 12.8016 --left-bound=-40 --right-bound=40 --antenna-pattern antenna_factor_12000khz.npz wallops/ 12000` 
+   (I've tried it out with `python3 batch_genetic_solver.py --spacing 12.8016 --left-bound=-40 --right-bound=40 --antenna-pattern npz_files/antenna_factor_12000khz.npz wallops/ 12000` 
    to generate a beam that covers an 80 degree FOV for the Wallops antenna spacing at 12000 kHz). This script will generate plots 
    of radiation patterns for different scoring criteria in a folder (wallops/ when I ran it), plus an HDF5 file with the results for the best configurations.
    The plots it generates will have all results for each configuration (sidelobe level, ripple, etc.), plotting the
    array factors in the top panel and antenna phases in the bottom panel. Any non-transmitting antennas will be shown
    as hollow circles of zero phase in the bottom panel. An example plot is included below. A plot is also generated that compares
    the "best" array pattern for each configuration, for easy comparison of how the constraints guide the solutions.
+   There are options for creating a polar plot as well as showing the regions for user assigned ripple, transition width, and side lobe.
 3. Choose your favourite array factors, and copy the relative phases for each antenna into `beam_corrections.py`'s 
    `cached_weights` function, for the frequency you optimized for. You can either provide angles in degrees, or complex phases (if you have dead antennas).
    You can also only supply phases for the left half of the array, if the phases are mirrored, to avoid tedious copying.
