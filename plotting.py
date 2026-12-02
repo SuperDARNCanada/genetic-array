@@ -2,6 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib
 import shutil
+import os
 
 # Global values that will be used by other scripts
 matplotlib.rcParams['backend'] = 'Agg'
@@ -72,4 +73,361 @@ class Multiple:
 
     def formatter(self):
         return plt.FuncFormatter(multiple_formatter(self.denominator, self.number, self.latex))
+
+
+def plot_trials(weights,
+                gains,
+                angles,
+                title,
+                filename,
+                ripple=None,
+                sidelobe=None,
+                transition_width=None,
+                show_ripple=False,
+                show_side_lobes=False,
+                show_transition_width=False,
+                show_phase_wrapping=False,
+                show_polar=False,
+                vlines=None
+    ):
+    """Plot the gain pattern in the horizontal plane and phases of each antenna.
+
+    Parameters
+    ----------
+    weights: list of np.array
+        List of arrays containing complex weights for each antenna.
+    gains: list
+        List of arrays with gain values. Array dimensions should match 'angles'
+    angles: np.array
+        Array of angular directions corresponding to gain patterns.
+    title: str
+        Title of the plot.
+    filename: str
+        Name of file to save plot as.
+    ripple: float
+        The ripple in the gain pattern hardcoded, in dB.
+    sidelobe: float
+        The peak sidelobe level in the gain pattern hardcoded, in dB.
+    transition_width: float
+        The transition width in the gain pattern hardcoded, in degrees.
+    show_ripple: bool
+        If True, show the ripple in the gain pattern.
+    show_side_lobes: bool
+        If True, show the side lobes in the gain pattern.
+    show_transition_width: bool
+        If True, show the transition width in the gain pattern.
+    show_phase_wrapping: bool
+        If True, show the phase wrapped in the phase plot.
+    """
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8))
+    fig.suptitle(title)
+
+    # Set the y-axis limits for the gain plot
+    pad = 2  # Extra breathing room (in dB) before rounding
+    # Round min down and max up to the nearest multiple of 5
+    y_floor = np.floor((np.min(gains) - pad) / 5) * 5
+    y_roof = np.ceil((np.max(gains) + pad) / 5) * 5
+
+
+    # Initialize the gain plot
+    for i in range(len(gains)):
+        ax1.plot(angles, gains[i])
+        ax1.set_ylim(y_floor, y_roof)
+
+    # Create vertical lines at the FOV boundaries
+    if vlines is not None:
+        for vline in vlines:
+            ax1.axvline(x=vline, color='k', linestyle='--')
+
+    # Create a shaded region for the ripple if requested
+    if show_ripple and ripple is not None:
+        gain_axis_edges = [np.max(gains), np.max(gains) - ripple]
+        if np.min(angles) == 0:
+            az_axis_edges = [0, vlines[0]]
+        else:
+            az_axis_edges = [vlines[0], vlines[1]]
+        ax1.fill_between(az_axis_edges, gain_axis_edges[0], gain_axis_edges[1], color='green', alpha=0.3, label='Ripple')
+
+    # Create a shaded region for the transition width if requested
+    if show_transition_width and transition_width is not None:
+        if np.min(angles) == 0:
+            az_axis_edges = [vlines[0], vlines[0] + transition_width]
+            ax1.axvspan(az_axis_edges[0], az_axis_edges[1], color='lightgray', alpha=0.3, zorder=0, label='Transition Width')
+        else:
+            az_axis_edges = [vlines[0], vlines[0] + transition_width]
+            ax1.axvspan(-az_axis_edges[0], -az_axis_edges[1], color='lightgray', alpha=0.3, zorder=0)
+            ax1.axvspan(az_axis_edges[0], az_axis_edges[1], color='lightgray', alpha=0.3, zorder=0, label='Transition Width')
+
+    # Create a shaded region for the side lobe if requested
+    # Note side lobe level is max of gain plus the sidelobe level (which is negative)
+    if show_side_lobes and sidelobe is not None:
+        gain_axis_edges = [y_roof, np.max(gains) + sidelobe]
+        if np.min(angles) == 0:
+            az_axis_edges = [vlines[0] + transition_width, np.max(angles)]
+            ax1.fill_between(az_axis_edges, gain_axis_edges[0], gain_axis_edges[1], color='blue', alpha=0.3, label='Sidelobe')
+        else:
+            az_axis_edges = [vlines[0] + transition_width, np.max(angles)]
+            ax1.fill_between(-az_axis_edges, gain_axis_edges[0], gain_axis_edges[1], color='blue', alpha=0.3)
+            ax1.fill_between(az_axis_edges, gain_axis_edges[0], gain_axis_edges[1], color='blue', alpha=0.3, label='Sidelobe')
+
+
+    # Create a legend for the shaded regions if any of them are shown
+    if (show_ripple or show_side_lobes or show_transition_width) and np.min(angles) == 0:
+        ax1.legend(loc='lower left')
+    elif (show_ripple or show_side_lobes or show_transition_width):
+        ax1.legend(loc='lower center')
+
+    # Add grid lines and labels to the plots
+    ax1.yaxis.grid()
+    ax1.set_xlabel('Azimuth (degrees)')
+    ax1.set_ylabel('Gain (dB)')
+
+    # plot phase and wrap if specified
+    for i in range(len(weights)):
+        inactive = np.abs(weights[i]) < 0.01
+        mask = np.argwhere(inactive)[:, 0]
+        if show_phase_wrapping:
+            phase = np.mod(np.angle(weights[i]), 2 * np.pi)  # wrapped into [0, 2*pi)
+        else:
+            phase = np.unwrap(np.angle(weights[i]))
+        plot_arr = np.ma.masked_where(inactive, phase)
+        line, = ax2.plot(plot_arr, marker='o', linestyle='-')
+        ax2.scatter(mask, np.zeros(mask.shape), marker='o', fc='white', ec=line.get_color())
+        ax2.set_xlim(-0.5, weights.shape[1]-0.5)
+
+    major = Multiple(denominator=1)
+    minor = Multiple(denominator=4)
+    ax2.yaxis.set_major_locator(major.locator())
+    ax2.yaxis.set_minor_locator(minor.locator())
+    ax2.yaxis.set_major_formatter(major.formatter())
+    ax2.yaxis.grid()
+
+    ax2.set_xlabel("Antenna Index")
+    ax2.set_ylabel("Phase (radians)")
+    plt.savefig(filename,
+                bbox_inches='tight',
+                dpi=300
+        )
+    plt.close(fig)
+
+    # =========================================================
+    # SEPARATE POLAR GAIN PLOT (NORTHERN 180 DEGREES)
+    # =========================================================
+    if show_polar:
+        # Create a separate figure
+        fig_polar, ax_polar = plt.subplots(
+            figsize=(10, 8),
+            subplot_kw={'projection': 'polar'}
+        )
+
+        # Convert angles to radians
+        angles_rad = np.deg2rad(angles)
+
+        # Determine radial limits
+        pad = 2
+        y_floor = np.floor((np.min(gains) - pad) / 5) * 5
+        y_roof = np.ceil((np.max(gains) + pad) / 5) * 5
+
+        radial_offset = 0 # Can Adjust if wanting different coords
+
+        # Mirror the right-half data onto the left half
+        mirrored_angles = -angles_rad
+
+        gain_handles = [] # list for handling gain legend entrees
+
+        # Plot each gain pattern
+        keywords = ["Ripple", "Sidelobe", "Transition Width"]
+        for i in range(len(gains)):
+            if any(word in title for word in keywords):
+                leg_label = f"Batch Attempt {i + 1}"
+            else:
+                leg_label = f"Best Iteration: {ripple}, {sidelobe}, {transition_width}"
+            # Original right-half pattern
+            (gain_line,) = ax_polar.plot(
+                angles_rad + np.pi/2,
+                gains[i] + radial_offset,
+                label=leg_label
+            )
+            gain_handles.append(gain_line)
+
+            # Mirrored left-half pattern
+            ax_polar.plot(
+                mirrored_angles + np.pi/2,
+                gains[i] + radial_offset,
+                color=ax_polar.lines[-1].get_color()
+            )
+
+        # Configure polar orientation
+        ax_polar.set_theta_zero_location('E')
+        ax_polar.set_theta_direction(1)
+
+        # Display only the northern 180 degrees
+        ax_polar.set_thetamin(0)
+        ax_polar.set_thetamax(180)
+
+        # Configure radial axis
+        ax_polar.set_ylim(y_floor, y_roof)
+
+        radial_ticks = np.arange(
+            y_roof,
+            y_floor,
+            -20
+        )
+
+        ax_polar.set_yticks(radial_ticks)
+        ax_polar.set_yticklabels([
+            f'{tick:.0f} dB'
+            for tick in radial_ticks
+        ])
+
+        # Configure angular ticks
+        ax_polar.set_thetagrids(
+            np.arange(0, 181, 30)
+        )
+
+        # Add FOV boundaries
+        if vlines is not None:
+            for vline in vlines:
+                ax_polar.plot(
+                    [np.deg2rad(vline) + np.pi/2, np.deg2rad(vline) + np.pi/2],
+                    [y_roof, y_floor],
+                    color='black',
+                    linestyle='--',
+                    linewidth=1
+                )
+
+                # Mirrored FOV boundary
+                ax_polar.plot(
+                    [-np.deg2rad(vline) + np.pi/2, -np.deg2rad(vline) + np.pi/2],
+                    [y_floor, y_roof],
+                    color='black',
+                    linestyle='--',
+                    linewidth=1
+                )
+
+        region_handles = [] # list for handling legend entrees
+
+        # Create a shaded region for the ripple if requested
+        if show_ripple and ripple is not None:
+            gain_axis_edges = [np.max(gains), np.max(gains) - ripple]
+            if np.min(angles) == 0:
+                az_axis_edges = [vlines[0] + 90, -vlines[0] + 90]
+            else:
+                az_axis_edges = [vlines[0] + 90, vlines[1] + 90]
+            az_arc = np.linspace(az_axis_edges[0], az_axis_edges[1], 100)
+            ripple_patch = ax_polar.fill_between(np.deg2rad(az_arc), gain_axis_edges[0], gain_axis_edges[1], color='green', alpha=0.3, label='Ripple')
+            region_handles.append(ripple_patch) # add legend entree
+
+        # Create a shaded region for the transition width if requested
+        if show_transition_width and transition_width is not None:
+            az_start = vlines[0] + 90
+            if np.min(angles) == 0:
+                az_end = vlines[0] + transition_width + 90
+                fov_width = 2 * vlines[0]
+            else:
+                az_end = vlines[1] + transition_width + 90
+                fov_width = vlines[0] - vlines[1]
+
+            # Left/first side
+            tw_patch = ax_polar.axvspan(
+                np.deg2rad(az_start),
+                np.deg2rad(az_end),
+                color='lightgray',
+                alpha=0.3,
+                zorder=0,
+                label='Transition Width'
+            )
+            region_handles.append(tw_patch) # add legend entree
+
+            # Right/mirrored side across 90° (boresight)
+            ax_polar.axvspan(
+                np.deg2rad(az_start - fov_width),
+                np.deg2rad(az_end - fov_width - 2 * transition_width),
+                color='lightgray',
+                alpha=0.3,
+                zorder=0
+            )
+
+        # Create a shaded region for the side lobe if requested
+        # Note side lobe level is max of gain plus the sidelobe level (which is negative)
+        if show_side_lobes and sidelobe is not None:
+            gain_axis_edges = [y_roof, np.max(gains) + sidelobe]
+
+            # Positive/right-side sidelobe arc (from end of transition width to pattern edge)
+            az_start = vlines[0] + transition_width + 90
+            az_end = np.max(angles) + 90
+            az_arc = np.linspace(az_start, az_end, 100)
+
+            sidelobe_patch = ax_polar.fill_between(
+                np.deg2rad(az_arc),
+                gain_axis_edges[0],
+                gain_axis_edges[1],
+                color='blue',
+                alpha=0.3,
+                label='Sidelobe'
+            )
+            region_handles.append(sidelobe_patch) # add legend entree
+
+            # Mirror across 90° boresight (180 - az_arc)
+            ax_polar.fill_between(
+                np.deg2rad(180 - az_arc),
+                gain_axis_edges[0],
+                gain_axis_edges[1],
+                color='blue',
+                alpha=0.3
+            )
+
+
+        # Formatting
+        ax_polar.set_title(
+            f'{title} Polar Plot',
+            pad=25
+        )
+
+        ax_polar.grid(True)
+
+        extra_artists = [] # make sure extra legends are saved in plot
+
+        # First legend: Array Gain lines (top right)
+        if gain_handles:
+            num_cols = int(np.ceil(len(gain_handles) / 3))
+            if any(word in title for word in keywords):
+                leg_title = f"Gain Patterns"
+            else:
+                leg_title = f"Gain Patterns [Ripple, Sidelobe, Transition Width]"
+            gain_legend = ax_polar.legend(
+                handles=gain_handles,
+                loc="upper center",
+                bbox_to_anchor=(0.5, 0.2),
+                ncol=num_cols,
+                title=leg_title,
+            )
+            ax_polar.add_artist(gain_legend)
+            extra_artists.append(gain_legend)
+
+		# Second legend: Shaded Regions (stacked right below the first legend)
+        if region_handles:
+            region_legend = ax_polar.legend(
+                handles=region_handles,
+                loc="upper right",
+                #bbox_to_anchor=(0.85, 1.0), # for manually setting location of this legend
+                title="Regions",
+            )
+            extra_artists.append(region_legend)
+
+        plt.tight_layout()
+
+        # Generate output filename
+        base, ext = os.path.splitext(filename)
+        polar_filename = f'{base}_polar_plot{ext}'
+
+        # Save separate polar plot
+        plt.savefig(
+            polar_filename,
+            bbox_inches='tight',
+            bbox_extra_artists=extra_artists,
+            dpi=300
+        )
+
+        plt.close(fig_polar)
 

@@ -38,7 +38,7 @@ The top-level groups for this file are the frequencies in kHz that have been opt
 The workflow to generate a new wide-beam pattern will go something like this:
 1. Get data for the antenna radiation pattern from NEC or xnec2c (I've included a file in the repo with this data for 12 MHz in the npz_files folder, called `antenna_factor_12000khz.npz`)
 2. Run the script `batch_genetic_solver.py` with the arguments for your desired wide-beam configuration 
-   (I've tried it out with `python3 batch_genetic_solver.py --spacing 12.8016 --left-bound=-40 --right-bound=40 --antenna-pattern npz_files/antenna_factor_12000khz.npz wallops/ 12000` 
+   (I've tried it out with `python3 batch_genetic_solver.py --spacing 12.8016 --left-bound=-40 --right-bound=40 npz_files/antenna_factor_12000khz.npz wallops/ 12000` 
    to generate a beam that covers an 80 degree FOV for the Wallops antenna spacing at 12000 kHz). This script will generate plots 
    of radiation patterns for different scoring criteria in a folder (wallops/ when I ran it), plus an HDF5 file with the results for the best configurations.
    The plots it generates will have all results for each configuration (sidelobe level, ripple, etc.), plotting the
