@@ -15,6 +15,13 @@ def cached_weights(num_antennas, freq_khz: int):
             -0.8806308 - 0.47380316j, 0.35340735 - 0.9354695j, 0.5615241 - 0.82746035j, -0.9999143 - 0.01309336j,
             -0.00693482 + 0.999976j, 0.86015075 + 0.5100398j, 0. - 0.j, -0.37670207 - 0.92633444j
         ],
+        # added 10500 for xnec2c testing
+        10500: [
+            1. - 0.j, -0.48133704 + 0.8765356j, 0.6082936 - 0.7937121j, 0.11753573 - 0.99306864j,
+            -0.9724519 - 0.23310351j, -0.35397393 + 0.9352553j, -0.5135601 + 0.8580536j, 0.88627064 - 0.46316776j,
+            0.88627064 - 0.46316776j, -0.5135601 + 0.8580536j, -0.35397393 + 0.9352553j, -0.9724519 - 0.23310351j,
+            0.11753573 - 0.99306864j, 0.6082936 - 0.7937121j, -0.48133704 + 0.8765356j, 1. - 0.j
+        ],
     }
     if num_antennas == 16:
         if freq_khz in cached_values_16_antennas.keys():
@@ -61,15 +68,26 @@ def calculate_directivities(weights, normalize=False):
 
 
 if __name__ == '__main__':
-    plot_dir = 'test/'
+    # Rem config
+    # plot_dir = 'test/'
+    # num_antennas = 16  # main array
+    # freq = 12.0e6  # Hz
+    # freq_khz = int(round(freq / 1000))
+    # angular_res = 0.01  # degrees
+    # left_bound = -38.88  # FOV boundary, in degrees right of boresight
+    # right_bound = 38.88  # FOV boundary, in degrees right of boresight
+    # direction = 0.0  # degrees right of boresight
+    # antenna_spacing = 12.8016  # meters
+
+    plot_dir = 'beam_cor_test/'
     num_antennas = 16  # main array
-    freq = 12.0e6  # Hz
+    freq = 10.5e6  # Hz
     freq_khz = int(round(freq / 1000))
     angular_res = 0.01  # degrees
-    left_bound = -38.88  # FOV boundary, in degrees right of boresight
-    right_bound = 38.88  # FOV boundary, in degrees right of boresight
+    left_bound = -25.92  # FOV boundary, in degrees right of boresight
+    right_bound = 25.92  # FOV boundary, in degrees right of boresight
     direction = 0.0  # degrees right of boresight
-    antenna_spacing = 12.8016  # meters
+    antenna_spacing = 15.24  # meters
 
     passband = (left_bound - direction, right_bound - direction)
 
@@ -97,7 +115,8 @@ if __name__ == '__main__':
     window = chebyshev_30
 
     ### Load in the antenna factor from the NEC simulation ###
-    nec_data = np.load("wallops/wallops_12000khz.npz")
+    # nec_data = np.load("wallops/wallops_12000khz.npz")
+    nec_data = np.load("npz_files/ttfd_10500.npz")
     element_factor = nec_data["data"]
     azs = nec_data["az"]
     colat = nec_data["el"]
@@ -105,6 +124,7 @@ if __name__ == '__main__':
     interp_data = np.interp(np.arange(-90, 90, angular_res), azs - 90, element_factor[colat_idx, :])
     interp_data -= interp_data.max()
 
+    # TODO: what does intf_window do? Is it needed for anything
     intf_window = [0.1038961039, 1.0, 1.0, 0.1038961039]
     pointing_diffs = []
     for direction in directions:
