@@ -385,7 +385,7 @@ def report_symmetry(data, half_width=60):
 # Output writers
 # ---------------------------------------------------------------------------
 
-def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_xnec2c_output_'):
+def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_xnec2c_outfile_'):
     """Write one .npz file per frequency.
 
     File naming
@@ -425,7 +425,7 @@ def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_x
         report_symmetry(data)
 
 
-def write_combined(data_by_freq, out_stem, boresight_phi, mirror):
+def write_combined(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_xnec2c_outfile_allfreqs_'):
     """Write all frequencies into a single .npz file.
 
     Key layout
@@ -449,7 +449,16 @@ def write_combined(data_by_freq, out_stem, boresight_phi, mirror):
     az    = np.arange(NPHI,   dtype=np.int64)
     el    = np.arange(NTHETA, dtype=np.int64)
     freqs = sorted(data_by_freq)
-    path  = out_stem if out_stem.lower().endswith('.npz') else f'{out_stem}.npz'
+
+    # Determine whether out_stem should be treated as a directory.
+    is_dir = os.path.isdir(out_stem) or out_stem.endswith(os.sep)
+
+    if is_dir:
+        # Directory mode: always use prefix + frequency as the filename.
+        path = os.path.join(out_stem, f'{prefix}_allfreqs_kHz.npz')
+    else:
+        # File-stem mode: original behaviour, prefix not applied.
+        path  = out_stem if out_stem.lower().endswith('.npz') else f'{out_stem}_allfreqs.npz'
 
     arrays = {'az': az, 'el': el, 'freqs': np.array(freqs, dtype=np.float64)}
     for f in freqs:
@@ -583,7 +592,7 @@ def parse_args():
 
     # --- Output prefix (split mode, directory output) ---
     p.add_argument(
-        '--prefix', default='reading_xnec2c_output_',
+        '--prefix', default='reading_xnec2c_outfile',
         help='Filename prefix used when writing split files into a directory.\n'
              'Output filenames become <outdir>/<prefix><mhz>MHz.npz.\n'
              'Example: --prefix ttfd_  →  npz_files/ttfd_8.000MHz.npz\n'
@@ -712,7 +721,7 @@ def main():
     # Pass 2: reorient and write output.
     # ------------------------------------------------------------------
     if args.mode == 'combined':
-        write_combined(all_data, args.out, args.boresight_phi, args.mirror)
+        write_combined(all_data, args.out, args.boresight_phi, args.mirror, prefix=args.prefix)
     else:
         # Default: --split
         write_split(all_data, args.out, args.boresight_phi, args.mirror,

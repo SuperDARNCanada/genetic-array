@@ -52,8 +52,6 @@ def inspect_h5(filepath):
             print(f"{indent}   {BLUE}Data:{RESET}\n{data}\n")
 
     with h5py.File(filepath, "r") as f:
-        print(f"=== File: {filepath} ===")
-
         # 1. Print root-level attributes first (visititems skips root)
         for key, val in f.attrs.items():
             print(f"@ {GREEN}{key}{RESET}: {val}")
@@ -70,6 +68,40 @@ def parser():
             return [float(x) for x in arg.split(',')]
         except ValueError:
             raise argparse.ArgumentTypeError(f"{RED}'{arg}' must be comma-separated numbers{RESET}")
+
+    class ParseFreqsAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            freqs = []
+            for item in values:
+                # Support comma-separated inputs like "100,200,300" as well
+                for token in item.split(","):
+                    token = token.strip()
+                    if not token:
+                        continue
+                    if ":" in token:
+                        parts = token.split(":")
+                        if len(parts) != 3:
+                            raise argparse.ArgumentTypeError(
+                                f"Range '{token}' must be in 'start:stop:step' format"
+                            )
+                        try:
+                            start, stop, step = map(float, parts)
+                        except ValueError:
+                            raise argparse.ArgumentTypeError(
+                                f"Range '{token}' must contain numeric values"
+                            )
+                        if step == 0:
+                            raise argparse.ArgumentTypeError("Step cannot be zero")
+                        eps = step * 1e-9
+                        freqs.extend(np.arange(start, stop + eps, step).tolist())
+                    else:
+                        try:
+                            freqs.append(float(token))
+                        except ValueError:
+                            raise argparse.ArgumentTypeError(
+                                f"Invalid frequency value: '{token}'"
+                            )
+            setattr(namespace, self.dest, freqs)
 
 
     # Set up argument parser
@@ -100,10 +132,13 @@ def parser():
     # Add optional argument for printing output file to terminal (hdf5/h5py file)
     parser.add_argument('-i', '--inspect-h5', action="store_true", help='print the entire contents of the output hdf5 file to terminal')
 
+    # Add optional argument for overwriting existing output files
+    parser.add_argument('-o', '--overwrite', action="store_true", help='overwrite existing output files instead of creating a new version')
+
     # Add mandatory arguments
     parser.add_argument('antenna_pattern', type=str, help='.npz file with antenna pattern data')
     parser.add_argument('outdir', type=str, help='directory to put results and plots in')
-    parser.add_argument('freqs', nargs='+', type=float, help='frequencies in kHz to optimize for')
+    parser.add_argument('freqs', nargs='+', action=ParseFreqsAction, help='frequencies in kHz to optimize for (e.g. 8000, 9500 or 8000:10500:100)')
 
     args = parser.parse_args()
 
@@ -198,8 +233,12 @@ def main():
     for freq in freqs:
         print("{}{}======== Current Frequency:{} {:.3f} MHz {}========{}".format("\n",RED, RESET,freq * 1e-6,RED,RESET))
         el_factor = np.load(args.antenna_pattern)
+        if len(freqs) > 1:
+            key = f"data_{int(round(freq * 1e-3)):05d}kHz"
+        else:
+            key = "data"
         interp_data = np.interp(azimuths, el_factor['az'] - 90,
-                                el_factor['data'][70])  # 70 is the colatitude, in degrees
+                                el_factor[key][70])  # 70 is the colatitude, in degrees
         interp_data -= interp_data.max()
         interp_data = np.power(10, interp_data / 20)
         best_weights = []
@@ -289,10 +328,14 @@ def main():
         # Save the results to an HDF5 file
         base = f'{out_dir}/results_{int(freq/1000):05d}kHz'
         outfile = f'{base}.hdf5'
-        for version in range(1, 10000): # if you have more than 10,000 versions of the same frequency, you have bigger problems
-            if not os.path.exists(outfile):
-                break
-            outfile = f'{base}_v{version}.hdf5'
+        if args.overwrite:
+            if os.path.exists(outfile):
+                os.remove(outfile)
+        else:
+            for version in range(1, 10000):  # if you have more than 10,000 versions of the same frequency, you have bigger problems
+                if not os.path.exists(outfile):
+                    break
+                outfile = f'{base}_v{version}.hdf5'
         
         # Generate all combinations in the exact order of nested loops
         param_combos = list(
