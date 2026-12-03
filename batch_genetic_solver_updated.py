@@ -17,6 +17,59 @@ BLUE = "\033[94m"
 RESET = "\033[0m"
 
 
+def save_dataset_to_hdf5(
+    outfile: str,
+    np_dataset: np.ndarray,
+    fov_width: float
+) -> None:
+    with h5py.File(outfile, "a") as f:
+        for freq in np.unique(np_dataset["freq"]):
+            freq_name = f"{int(freq/1000):05d}"
+            freq_grp = f.require_group(freq_name)
+            freq_grp.attrs["freq_hz"] = freq
+
+            freq_rows = np_dataset[np_dataset["freq"] == freq]
+
+            for row in freq_rows:
+                ripple = row["ripple"]
+                sidelobe = row["sidelobe"]
+                width = row["width"]
+
+                combo_name = f"rip{ripple:.2f}_sl{sidelobe:.1f}_tw{width:.1f}"
+                g = freq_grp.create_group(combo_name)
+
+                # Save scalar attributes
+                g.attrs["ripple"] = ripple
+                g.attrs["sidelobe"] = sidelobe
+                g.attrs["transition_width"] = width
+                g.attrs["fov_width"] = fov_width
+
+                # Save datasets
+                ds = g.create_dataset("complex_phases", data=row["complex_phases"])
+                ds.attrs["description"] = "Best complex weights for each antenna, in the order of antenna index."
+                ds.attrs["units"] = "Complex numbers (magnitude and phase)"
+
+                ds = g.create_dataset("phases_deg", data=row["phases_deg"])
+                ds.attrs["description"] = "Best phase values for each antenna in degrees."
+                ds.attrs["units"] = "Degrees"
+
+                ds = g.create_dataset("antenna_mags", data=np.abs(row["complex_phases"]))
+                ds.attrs["description"] = "Best magnitude values for each antenna."
+                ds.attrs["units"] = "Linear"
+
+                ds = g.create_dataset("penalties", data=np.asarray(row["penalties"], dtype=np.float64))
+                ds.attrs["description"] = "Best penalty values for this solution."
+                ds.attrs["units"] = "Dimensionless"
+
+                ds = g.create_dataset("array_factor", data=np.asarray(row["array_factor"], dtype=np.float64))
+                ds.attrs["description"] = "Array factor values for each azimuth angle."
+                ds.attrs["units"] = "Dimensionless"
+
+                ds = g.create_dataset("grid", data=np.asarray(row["grid"], dtype=np.float64))
+                ds.attrs["description"] = "Azimuth angles for the grid."
+                ds.attrs["units"] = "Degrees"
+
+
 def inspect_h5(filepath):
     def print_node(name, obj):
         # Calculate indentation based on folder depth
@@ -52,6 +105,8 @@ def inspect_h5(filepath):
             print(f"{indent}   {BLUE}Data:{RESET}\n{data}\n")
 
     with h5py.File(filepath, "r") as f:
+        print(f"\n{RED}======== Output File Contents of {filepath} ========{RESET}\n")
+
         # 1. Print root-level attributes first (visititems skips root)
         for key, val in f.attrs.items():
             print(f"@ {GREEN}{key}{RESET}: {val}")
@@ -325,7 +380,9 @@ def main():
 
         gains = [af[i, 0, :] for i in range(af.shape[0])]
 
+        # ------------------------------------------------------------
         # Save the results to an HDF5 file
+        # ------------------------------------------------------------
         base = f'{out_dir}/results_{int(freq/1000):05d}kHz'
         outfile = f'{base}.hdf5'
         if args.overwrite:
@@ -339,47 +396,43 @@ def main():
         
         # Generate all combinations in the exact order of nested loops
         param_combos = list(
-            itertools.product(ripples, sidelobe_levels, transition_widths)
+            itertools.product(freqs, ripples, sidelobe_levels, transition_widths)
         )
 
-        with h5py.File(outfile, "a") as f:
-            freq_name = f"{int(freq/1000):05d}"
+        N = len(param_combos)
+        M = num_antennas       # Length of best_weights[i] and best_weights_deg[i]
 
-            freq_grp = f.create_group(freq_name)
-            freq_grp.attrs["freq_hz"] = freq
+        # 2. Define the schema for the single np.ndarray
+        dataset_dtype = np.dtype([
+            ("freq", np.float64),
+            ("ripple", np.float64),
+            ("sidelobe", np.float64),
+            ("width", np.float64),
+            ("complex_phases", np.complex128, (M,)),
+            ("phases_deg", np.float64, (M,)),
+            ("penalties", object),      # Handles scalar float, 1D array, or varying lengths
+            ("array_factor", object),   # Matches length of azimuths for that freq
+            ("grid", object),           # Stores azimuths specific to that freq
+        ])
 
-            # Pair each sequential index 'i' with its exact (ripple, sidelobe, width) tuple
-            for i, (ripple, sidelobe, width) in enumerate(param_combos):
-                combo_name = f"rip{ripple:.2f}_sl{sidelobe:.1f}_tw{width:.1f}"
-                g = freq_grp.create_group(combo_name)
+        np_dataset = np.zeros(N, dtype=dataset_dtype)
 
-                # Save connected scalar attributes
-                g.attrs["ripple"] = ripple
-                g.attrs["sidelobe"] = sidelobe
-                g.attrs["transition_width"] = width
-                g.attrs["fov_width"] = right_bound - left_bound
+        for i, (freq, ripple, sidelobe, width) in enumerate(param_combos):
+            np_dataset[i]["freq"] = freq
+            np_dataset[i]["ripple"] = ripple
+            np_dataset[i]["sidelobe"] = sidelobe
+            np_dataset[i]["width"] = width
+            np_dataset[i]["complex_phases"] = best_weights
+            np_dataset[i]["phases_deg"] = best_weights_deg
+            np_dataset[i]["penalties"] = best_penalties
+            np_dataset[i]["array_factor"] = gains
+            np_dataset[i]["grid"] = azimuths
+        
+        save_dataset_to_hdf5(outfile, np_dataset, right_bound - left_bound)
 
-                # Slice index 'i' from flat output lists/arrays
-                ds = g.create_dataset("complex_phases", data=best_weights[i])
-                ds.attrs["description"] = "Best complex weights for each antenna, in the order of antenna index."
-                ds.attrs["units"] = "Complex numbers (magnitude and phase)"
-                ds = g.create_dataset("phases_deg", data=best_weights_deg[i])
-                ds.attrs["description"] = "Best phase values for each antenna in degrees."
-                ds.attrs["units"] = "Degrees"
-                ds = g.create_dataset("antenna_mags", data=np.abs(best_weights[i]))
-                ds.attrs["description"] = "Best magnitude values for each antenna."
-                ds.attrs["units"] = "Linear"
-                ds = g.create_dataset("penalties", data=best_penalties[i])
-                ds.attrs["description"] = "Best penalty values for this solution."
-                ds.attrs["units"] = "Dimensionless"
-                ds = g.create_dataset("array_factor", data=np.array(gains[i]))
-                ds.attrs["description"] = "Array factor values for each azimuth angle."
-                ds.attrs["units"] = "Dimensionless"
-                ds = g.create_dataset("grid", data=azimuths)
-                ds.attrs["description"] = "Azimuth angles for the grid."
-                ds.attrs["units"] = "Degrees"
-
-        # Plot the results for this configuration
+        # ------------------------------------------------------------
+        # Plot the results for this configuration and individual freq
+        # ------------------------------------------------------------
         title = '{:.3f} MHz'.format(freq * 1e-6)
         filename = '{}/Genetic_Solutions_{:.1f}MHz_{}antennas.png' \
                    ''.format(out_dir, freq * 1e-6, num_antennas)
@@ -393,8 +446,8 @@ def main():
                                         vlines=vlines)
 
     # If the user requested to inspect the HDF5 file, print its contents
+    # Note that if running multiple frequencies, this will only inspect the last frequency's output file.
     if args.inspect_h5:
-        print(f"\n{RED}======== Output File Contents of {outfile} ========{RESET}\n")
         inspect_h5(outfile)
 
 
