@@ -313,7 +313,8 @@ def plot_trials(weights,
         )
 
         ax_polar.grid(True)
-        ax_polar.legend(loc='upper right', bbox_to_anchor=(1.2, 1.1))
+
+        ax_polar.legend(loc='upper right', bbox_to_anchor=(1.2, 1))
 
         # Generate output filename
         import os
