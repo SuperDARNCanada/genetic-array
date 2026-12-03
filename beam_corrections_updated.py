@@ -16,7 +16,7 @@ The *nominal* beam direction phi_d is the steering angle passed to linear_phase.
 element pattern and the window both distort the array factor, the *actual* median power direction
 of the combined beam differs from phi_d.  This script sweeps phi_d over the full scan range,
 finds the true median direction for each beam product (ACF = main auto-correlation, XCF =
-main × interferometer cross-correlation), and prints the corrected steering angles to use in
+main x interferometer cross-correlation), and prints the corrected steering angles to use in
 operations so each beam centre lands where intended.
  
 Usage
@@ -27,7 +27,7 @@ Usage
 Positional arguments
 --------------------
     pattern    : .npz element pattern from reading_xnec2c.py
-                 Required keys: data (181, 360) dB gain, az (360,) phi 0–359, el (181,) theta 0–180
+                 Required keys: data (181, 360) dB gain, az (360,) phi 0-359, el (181,) theta 0-180
     outdir     : directory for output plots (created if missing)
     freq_khz   : operating frequency in kHz (e.g. 12000 for 12 MHz)
  
