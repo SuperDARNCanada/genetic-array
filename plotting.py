@@ -1,3 +1,8 @@
+"""Plotting for genetic-array results.
+
+Importing this module sets global matplotlib state: Agg backend (no windows), font sizes, and LaTeX text
+rendering if a `latex` executable is on PATH.
+"""
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib
@@ -27,9 +32,11 @@ param_dict = {'font.size': SMALL_SIZE,          # controls default text sizes
 matplotlib.rcParams.update(param_dict)
 
 
-def multiple_formatter(denominator=2, number=np.pi, latex='\pi'):
-    """Copied from
-    https://stackoverflow.com/questions/40642061/how-to-set-axis-ticks-in-multiples-of-pi-python-matplotlib"""
+def multiple_formatter(denominator=2, number=np.pi, latex=r'\pi'):
+    """Tick formatter labelling values as reduced fractions of `number` (default pi), e.g. pi/2.
+
+    Source: https://stackoverflow.com/questions/40642061
+    """
     def gcd(a, b):
         while b:
             a, b = b, a % b
@@ -61,9 +68,11 @@ def multiple_formatter(denominator=2, number=np.pi, latex='\pi'):
 
 
 class Multiple:
-    """Copied from
-        https://stackoverflow.com/questions/40642061/how-to-set-axis-ticks-in-multiples-of-pi-python-matplotlib"""
-    def __init__(self, denominator=2, number=np.pi, latex='\pi'):
+    """Matching locator/formatter pair for ticks every number/denominator (default pi/2).
+
+    Source: https://stackoverflow.com/questions/40642061
+    """
+    def __init__(self, denominator=2, number=np.pi, latex=r'\pi'):
         self.denominator = denominator
         self.number = number
         self.latex = latex
@@ -90,34 +99,31 @@ def plot_trials(weights,
                 show_polar=False,
                 vlines=None
     ):
-    """Plot the gain pattern in the horizontal plane and phases of each antenna.
+    """Save a two-panel figure (gain vs azimuth; phase vs antenna index), plus an optional polar plot.
 
     Parameters
     ----------
-    weights: list of np.array
-        List of arrays containing complex weights for each antenna.
-    gains: list
-        List of arrays with gain values. Array dimensions should match 'angles'
-    angles: np.array
-        Array of angular directions corresponding to gain patterns.
-    title: str
-        Title of the plot.
-    filename: str
-        Name of file to save plot as.
-    ripple: float
-        The ripple in the gain pattern hardcoded, in dB.
-    sidelobe: float
-        The peak sidelobe level in the gain pattern hardcoded, in dB.
-    transition_width: float
-        The transition width in the gain pattern hardcoded, in degrees.
-    show_ripple: bool
-        If True, show the ripple in the gain pattern.
-    show_side_lobes: bool
-        If True, show the side lobes in the gain pattern.
-    show_transition_width: bool
-        If True, show the transition width in the gain pattern.
-    show_phase_wrapping: bool
-        If True, show the phase wrapped in the phase plot.
+    weights : np.ndarray, (n_sets, n_antennas) complex
+        Antennas with |w| < 0.01 are drawn as hollow markers at 0 phase.
+    gains : sequence of np.ndarray
+        dB patterns, one per weight set, matching angles.
+    angles : np.ndarray
+        Azimuths, degrees. A grid starting at 0 is treated as a symmetric half-pattern.
+    title : str
+    filename : str
+        Output image path. The polar plot is saved as <stem>_polar_plot<ext>.
+    ripple, sidelobe : float, optional
+        Criteria in dB, used for shading and legend labels.
+    transition_width : float, optional
+        Degrees.
+    show_ripple, show_side_lobes, show_transition_width : bool
+        Shade the corresponding mask regions (correct only for symmetric FOVs).
+    show_phase_wrapping : bool
+        Plot phase wrapped to [0, 2*pi) instead of unwrapped.
+    show_polar : bool
+        Also save a polar gain plot (mirrors the data about boresight).
+    vlines : sequence of float, optional
+        FOV edges in degrees: (right,) for symmetric grids, (left, right) otherwise.
     """
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8))
     fig.suptitle(title)
@@ -405,7 +411,7 @@ def plot_trials(weights,
             ax_polar.add_artist(gain_legend)
             extra_artists.append(gain_legend)
 
-		# Second legend: Shaded Regions (stacked right below the first legend)
+        # Second legend: Shaded Regions (stacked right below the first legend)
         if region_handles:
             region_legend = ax_polar.legend(
                 handles=region_handles,

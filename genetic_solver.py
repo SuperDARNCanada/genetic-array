@@ -1,3 +1,7 @@
+"""Adaptive genetic algorithm for phase-only wide-beam synthesis of a linear array.
+
+Known deviations and bugs relative to the source paper are documented in docs/genetic_solver_review.md.
+"""
 import copy
 import random
 import numpy as np
@@ -6,11 +10,37 @@ import matplotlib.pyplot as plt
 
 
 class GeneticSolver:
-    """Implements a genetic algorithm for optimizing the phase of each element in an antenna
-    array to synthesize a beam pattern specified by a peak sidelobe level and passband ripple.
+    """Optimize per-antenna phases so the far field meets a passband-ripple / sidelobe mask.
 
-    This is an attempt at recreating the method of Boeringer et al. (2005)
-    https://ieeexplore-ieee-org.cyber.usask.ca/document/1377611
+    Based on Boeringer, Werner & Machuga (2005), IEEE TAP 53(1), doi:10.1109/TAP.2004.838800.
+    The solver runs in __init__; read results from .weights and .best_penalty.
+
+    Parameters
+    ----------
+    num_antennas : int
+    antenna_spacing : float
+        Metres.
+    freq : float
+        Hz.
+    pb_ripple : float
+        Allowed passband ripple, dB (positive); lower bound = -pb_ripple in the passband.
+    sb_gain : float
+        Sidelobe ceiling, dB (negative), outside passband + transition width.
+    passband : tuple of float
+        (left, right) FOV bounds, degrees CW from boresight.
+    transition_width : float
+        Unconstrained band outside each passband edge, degrees.
+    angles : np.ndarray
+        Azimuth grid, degrees. Use 0..90 for symmetric problems (the solver then mirrors phases).
+    pop_size : int
+        Population size; must be >= 10 (the tournament sample size).
+    element_factor : np.ndarray
+        Linear element pattern on `angles`. Required in practice (None raises).
+    bad_antennas : list of int, optional
+        Non-transmitting antenna indices; any entry makes the problem asymmetric.
+
+    Symmetric mode (|left| == right and no bad antennas): both end antennas are fixed at 0 phase and
+    half the phases are mirrored. Otherwise the first working antenna is the 0-phase reference.
     """
     def __init__(self, num_antennas, antenna_spacing, freq, pb_ripple, sb_gain, passband, transition_width, angles,
                  pop_size, element_factor=None, bad_antennas: list = None):
@@ -91,8 +121,11 @@ class GeneticSolver:
         self._weights = self.find_weights()
 
     def find_weights(self):
-        """The top-level engine for the algorithm. All iteration is done in this function,
-        which returns the final set of weights."""
+        """Run the GA and return the best complex weights, shape (num_antennas,).
+
+        Stops when the penalty reaches 0, or when it improves by less than 1e-4 (relative) over
+        1000 iterations. There is no iteration cap.
+        """
         members = self.initialize_population()
         member_ff = self.calculate_far_field(members)
         member_penalties = self.penalty(member_ff)
@@ -180,7 +213,10 @@ class GeneticSolver:
         return weights
 
     def update_params(self, penalties):
-        """Update the parameters and their directions if need be."""
+        """After each 8-iteration block, step or reverse each GA parameter (paper §III-E, Table I).
+
+        penalties : (8,) best penalty from each iteration of the block.
+        """
         # Figure out how to adapt the parameters
         rate_idx = self._param_cycle[self._cycle_idx][0]
         range_idx = self._param_cycle[self._cycle_idx][1]
@@ -221,7 +257,7 @@ class GeneticSolver:
             self._cross_dir = 1
 
     def get_params(self, iteration):
-        """Get the mutation rate, mutation range, and crossover rate for this iteration."""
+        """Return (mutation rate, mutation range, number of crossovers) under test this iteration."""
         # These will be either 0 or 1 - 0 for current parameter, 1 for comparison parameter
         rate_choice = self._parameter_orders[iteration % 8, self._param_cycle[self._cycle_idx][0]]
         range_choice = self._parameter_orders[iteration % 8, self._param_cycle[self._cycle_idx][1]]
@@ -234,7 +270,11 @@ class GeneticSolver:
         return mut_rate, mut_range, cross_rate
 
     def make_children(self, parent1, parent2, num_crossovers, mutation_rate, mutation_range):
-        """Make num_children from the two provided parents."""
+        """Return two children from crossover of parent1/parent2 followed by uniform mutation.
+
+        num_crossovers may be fractional (rounded up or down at random); mutation_rate is the
+        per-gene probability; mutation_range is the full width (radians) of the uniform step.
+        """
         # Determine the number of crossover events.
         min_crossovers = np.floor(num_crossovers)
         max_crossovers = np.ceil(num_crossovers)
@@ -268,11 +308,14 @@ class GeneticSolver:
         return child1, child2
 
     def initialize_population(self):
-        """Randomly select 'population' sets of weights to initialize the algorithm."""
+        """Return (pop_size, num_weights) random phases in [0, 2*pi)."""
         return np.random.uniform(0, 1, (self._population, self._num_weights)) * 2 * np.pi
 
     def complexify_members(self, members):
-        """Converts members from radian angles into complex weights, zeroing out non-transmitting antennas."""
+        """Map (n, num_weights) phases (rad) to (n, num_antennas) complex weights.
+
+        Symmetric: end antennas = 1, phases mirrored. Asymmetric: reference antenna = 1, bad antennas = 0.
+        """
         if self._symmetric:
             complex_members = np.ones((members.shape[0], self._num_antennas), dtype=np.complex64)
             complex_members[:, 1:self._num_weights + 1] = np.exp(1j * members)
@@ -287,7 +330,7 @@ class GeneticSolver:
         return complex_members
 
     def calculate_far_field(self, members):
-        """Computes the far field pattern for the given members."""
+        """Return (n, n_angles) far field in dB (array factor x element factor), each row peaking at 0 dB."""
         complex_members = self.complexify_members(members)
         ff = self.array_factor(complex_members) * self.element_factor
         scale = 1 / np.max(np.abs(ff), axis=1)    # Normalize so that max amplitude is 1 in each far field pattern
@@ -295,18 +338,7 @@ class GeneticSolver:
         return 20 * np.log10(np.abs(ff))
 
     def array_factor(self, weights):
-        """Computes the array factor for the given array configuration.
-
-        Parameters
-        ----------
-        weights: np.ndarray
-            Array of weighting factors for each antenna. Each row is for one configuration
-
-        Returns
-        -------
-        af: np.ndarray
-            Array factor of radar array, at all points in [thetas, phis].
-        """
+        """Return the complex (linear) array factor, shape (n, n_angles), for (n, num_antennas) weights."""
         k = 2 * np.pi * self._freq / c
 
         spatial_grid = k * self._sine_space
@@ -318,7 +350,10 @@ class GeneticSolver:
         return af
 
     def penalty(self, ff_pattern):
-        """Compute the penalty function for a given far-field pattern"""
+        """Return (n,) penalties: sum of squared dB excursions above the upper / below the lower mask.
+
+        Side effect: if given a single pattern, it is plotted with plt.show() (debug leftover).
+        """
         penalties = np.zeros(ff_pattern.shape[0])
         for i in range(ff_pattern.shape[0]):
 
@@ -341,14 +376,17 @@ class GeneticSolver:
 
     @property
     def weights(self):
+        """Best complex weights, shape (num_antennas,)."""
         return self._weights
 
     @property
     def best_penalty(self):
+        """Final best penalty (0 = mask fully met)."""
         return self.all_penalties[-1]
 
     @property
     def all_penalties(self):
+        """Best penalty per iteration; doubled in symmetric mode to approximate the full -90..90 grid."""
         penalties = self._penalties
         if self._symmetric:
             penalties = [2.0 * x for x in penalties]

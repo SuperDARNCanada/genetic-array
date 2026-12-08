@@ -1,3 +1,7 @@
+"""Linear-array far-field math (array factor, steering, beam spoiling) plus legacy weight/plot helpers.
+
+Conventions: positions in metres, frequency in Hz, azimuth in degrees CW from boresight.
+"""
 import numpy as np
 from scipy.constants import speed_of_light
 import matplotlib.pyplot as plt
@@ -6,25 +10,27 @@ import plotting
 
 
 def array_factor(weights, antenna_positions, freq, els, phis, el_factor=None):
-    """Computes the array factor for the given array configuration.
+    """Far-field gain of a linear array, in dB, normalized by the number of antennas.
 
     Parameters
     ----------
-    weights: np.ndarray
-        Array of weighting factors for each antenna. Each row is for one configuration
-    antenna_positions: np.array
-        Array of spatial positions of antennas. Array assumed to be linear. 1D
-    freq: float
-        Frequency of radio wave. Hz
-    els: np.array
-        Array of elevation points in degrees for 3D spatial grid. 1D
-    phis: np.array
-        Array of azimuthal points in degrees for 3D spatial grid. 1D
+    weights : np.ndarray, (n_configs, n_antennas) complex
+        One row of antenna weights per configuration.
+    antenna_positions : np.ndarray, (n_antennas,)
+        Antenna positions along the array axis, metres.
+    freq : float
+        Frequency, Hz.
+    els : np.ndarray, (n_els,)
+        Elevation angles, degrees above horizon.
+    phis : np.ndarray, (n_az,)
+        Azimuth angles, degrees CW from boresight.
+    el_factor : np.ndarray, optional
+        Linear element pattern multiplied into the result; must broadcast to (n_els, n_az).
 
     Returns
     -------
-    af: np.ndarray
-        Array factor of radar array, at all points in [thetas, phis].
+    np.ndarray, (n_configs, n_els, n_az)
+        20*log10|AF * el_factor|.
     """
     k = 2 * np.pi * freq / speed_of_light
 
@@ -41,19 +47,11 @@ def array_factor(weights, antenna_positions, freq, els, phis, el_factor=None):
 
 
 def default_spatial_arrays(resolution):
-    """Creates elevation and azimuth arrays in radians with given angular resolution.
-
-    Parameters
-    ----------
-    resolution: float
-        Angular resolution in degrees.
+    """Elevation (0..90) and azimuth (-90..90) grids in degrees at roughly the given resolution (degrees).
 
     Returns
     -------
-    els: np.array
-        Array of elevation angles in degrees.
-    azs: np.array
-        Array of azimuth angles in degrees.
+    els, azs : np.ndarray
     """
     els = np.linspace(0, 90, round(90/resolution))
     azs = np.linspace(-90, 90, round(180/resolution))
@@ -62,58 +60,31 @@ def default_spatial_arrays(resolution):
 
 
 def default_antenna_positions(num_antennas, antenna_spacing: float = 15.24):
-    """Makes the spatial positions of all antennas in the array.
-
-    Assumes that all antennas are equally spaced in a linear array.
-
-    Parameters
-    ----------
-    num_antennas: int
-        Number of antennas in the array.
-    antenna_spacing: float
-        Uniform spacing between adjacent antennas. Meters.
-
-    Returns
-    -------
-    antenna_positions: np.array
-        Array of antenna positions along linear axis, in meters.
-    """
+    """Positions (metres) of a uniform linear array, centred on 0, with antenna_spacing (metres) between elements."""
     unit_spacing = np.linspace(-(num_antennas-1)/2, (num_antennas-1)/2, num_antennas)
     return antenna_spacing * unit_spacing
 
 
 def uniform_weights(num_antennas):
-    """Creates an array of uniform weights for each antenna.
-
-    Parameters
-    ----------
-    num_antennas: int
-        Number of antennas in array.
-
-    Returns
-    -------
-    antenna_weights: np.array
-        Array of weights for each antenna in the array.
-    """
+    """Array of num_antennas ones (uniform weights)."""
     return np.array(([1.0] * num_antennas))
 
 
 def linear_phase(antenna_positions, freq, direction):
-    """Creates a linear phase progression across the array.
+    """Unit-magnitude weights that steer a linear array.
 
     Parameters
     ----------
-    antenna_positions: np.array
-        Position of the antennas in the array. Assuming linear array.
-    freq: float
-        Frequency in Hz.
-    direction: float
-        Direction to "steer" the array to, in degrees right of boresight.
+    antenna_positions : np.ndarray
+        Antenna positions, metres.
+    freq : float
+        Frequency, Hz.
+    direction : float
+        Steering direction, degrees CW from boresight.
 
     Returns
     -------
-    weights: np.array
-        Array of weighting factors for each antenna.
+    np.ndarray, complex, same shape as antenna_positions
     """
     k = 2 * np.pi * freq / speed_of_light
     direction_rad = direction * np.pi / 180.0
@@ -125,17 +96,9 @@ def linear_phase(antenna_positions, freq, direction):
 
 
 def ideal_pattern(phis):
-    """Returns the ideal radiation pattern with the given angular points.
+    """Brick-wall pattern: 0.25 inside a hard-coded ±24.3° FOV around phi = 90° (pi/2), 0 elsewhere.
 
-    Parameters
-    ----------
-    phis: np.array
-        Azimuthal points in radians
-
-    Returns
-    -------
-    pattern: np.array
-        Ideal azimuthal radiation pattern.
+    phis are in radians, measured from the array axis (boresight = pi/2).
     """
     pattern = np.zeros(phis.shape)
     passband = np.where(
@@ -147,23 +110,23 @@ def ideal_pattern(phis):
 
 
 def kinsey_weights(taper, freq, passband, antenna_spacing):
-    """Finds the proper beam-spoiling weights based on Kinsey, 1997 and Leifer, 2016.
+    """Analytic beam-spoiling weights (Kinsey 1997; Leifer 2016).
 
     Parameters
     ----------
-    taper: np.array
-        Amplitude weights for each antenna in the array.
-    freq: float
-        Frequency in Hz.
-    passband: tuple
-        FOV of the array as (left bound, right bound) in degrees right of boresight.
-    antenna_spacing: float
-        Distance between antennas, in meters.
+    taper : np.ndarray
+        Amplitude per antenna.
+    freq : float
+        Frequency, Hz.
+    passband : tuple of float
+        (left, right) FOV bounds, degrees CW from boresight.
+    antenna_spacing : float
+        Metres.
 
     Returns
     -------
-    weights: np.array
-        Complex weighting factors for each antenna.
+    np.ndarray, complex
+        taper * exp(1j * phase).
     """
     normalization = np.dot(taper, taper)
     normalized_taper = taper / np.sqrt(normalization)
@@ -188,6 +151,23 @@ def kinsey_weights(taper, freq, passband, antenna_spacing):
 
 
 def cached_genetic_weights(num_antennas, freq):
+    """Hard-coded GA phases (degrees) as complex weights exp(-1j*phase); also in data/cached_weights_phases_deg.json.
+
+    Parameters
+    ----------
+    num_antennas : int
+        16: 8 stored phases mirrored across the array. 8: phases for antennas 4-11, others zero.
+    freq : float
+        Frequency, Hz; must exactly match a key (e.g. 10.5e6).
+
+    Returns
+    -------
+    np.ndarray, (16,) complex
+
+    Raises
+    ------
+    KeyError if freq isn't cached; ValueError if num_antennas isn't 8 or 16.
+    """
     cached_values_16_antennas = {
         10.4e6: [0., 33.21168501, 63.39856497, 133.51815213, 232.59694556, 287.65482653, 299.43588532, 313.30394893],
         10.5e6: [0., 33.22157987, 63.44769218, 134.09072554, 232.41818196, 288.18043116, 299.96678003, 312.81034918],
@@ -237,13 +217,7 @@ def cached_genetic_weights(num_antennas, freq):
 
 
 def plot_full_array_factor(gains):
-    """Plot a color plot of the full array factor.
-
-    Parameters
-    ----------
-    gains: np.ndarray
-        Array of gain vs azimuth and elevation.
-    """
+    """Show a colour image of gains, a (n_els, n_az) dB array. Blocks on plt.show()."""
 
     fig, ax1 = plt.subplots(1, 1, figsize=(12, 8))
     c = ax1.imshow(gains, origin='lower', aspect='auto')
@@ -258,18 +232,21 @@ def plot_full_array_factor(gains):
 
 
 def plot_horizontal_gain(fig, ax, gains, angles, labels, colors, bounds=True):
-    """Plot the gain pattern in the horizontal plane.
+    """Plot horizontal-plane gain patterns on an existing axis.
 
     Parameters
     ----------
-    gains: list
-        List of arrays with gain values. Array dimensions should match 'angles'
-    angles: np.array
-        Array of angular directions corresponding to gain patterns.
-    labels: list(str)
-        List of labels for each entry in 'gains'
-    title: str
-        Title of the plot.
+    fig : matplotlib.figure.Figure
+        Unused; kept for call compatibility.
+    ax : matplotlib.axes.Axes
+    gains : sequence of np.ndarray
+        dB patterns, each matching angles.
+    angles : np.ndarray
+        Azimuths, degrees.
+    labels, colors : sequence of str
+        One per pattern.
+    bounds : bool
+        Draw dashed lines at ±38.88° (fixed, legacy Wallops FOV).
     """
     #fig, ax = plt.subplots(1, 1, figsize=(10, 6))
     #fig.suptitle(title)
@@ -290,18 +267,17 @@ def plot_horizontal_gain(fig, ax, gains, angles, labels, colors, bounds=True):
 
 
 def plot_phases(fig, ax, weights, labels, legend=True):
-    """Plots sets of antenna weights with associated labels.
+    """Plot unwrapped phase (rad) vs antenna index for each weight set; antennas with |w| <= 1e-3 are skipped.
 
     Parameters
     ----------
-    ax: matplotlib.Axes
-        Axis to plot on.
-    weights: list of np.array
-        List of arrays containing complex weights for each antenna.
-    labels: list
-        List of labels, one per set (row) in weights.
-    title: str
-        Title of the plot
+    fig : matplotlib.figure.Figure
+        Unused; kept for call compatibility.
+    ax : matplotlib.axes.Axes
+    weights : sequence of np.ndarray, complex
+    labels : sequence of str
+        One per weight set.
+    legend : bool
     """
     if len(weights) != len(labels):
         raise ValueError("Could not match labels to data sets.")
@@ -333,34 +309,11 @@ def plot_phases(fig, ax, weights, labels, legend=True):
 
 
 def power_relative_to_full(weights):
-    """Returns the power output of weights relative to a full amplitude array.
-
-    Parameters
-    ----------
-    weights: np.array
-        Array of complex weighting factors for each antenna
-
-    Returns
-    -------
-    Power in dB relative to if each weight had magnitude 1.
-    """
+    """dB of sum|w| / n_antennas per row of a (n_configs, n_antennas) weight array (0 dB = all magnitudes 1)."""
     return 10 * np.log10(np.sum(np.abs(weights), axis=1) / weights.shape[1])
 
 
 def create_labels(labels, powers):
-    """Add relative powers in dB to the label list.
-
-    Parameters
-    ----------
-    labels: list
-        List of labels for each quantity
-    powers: list
-        List of relative powers in dB for each quantity.
-
-    Returns
-    -------
-    full_labels: list
-        List of full labels
-    """
+    """Return labels with ' (X.XXdB)' appended from the matching entry in powers."""
     full_labels = [l + ' ({:.2f}dB)'.format(powers[i]) for i, l in enumerate(labels)]
     return full_labels

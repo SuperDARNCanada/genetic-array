@@ -6,7 +6,14 @@ import os
 
 
 def read_data(filename):
-    """Reads the data from the file"""
+    """Parse a 4nec2 Elevation/Theta .txt export.
+
+    Returns
+    -------
+    data : np.ndarray, (181, 360) dBi, indexed [theta_i, phi_i] in file order
+    thetas, phis : np.ndarray, degrees as listed in the file
+    freq : float, Hz
+    """
     unit_conversions = {'Hz': 1, "khz": 1e3, "Mhz": 1e6}
     with open(filename, 'r') as f:
         lines = f.readlines()

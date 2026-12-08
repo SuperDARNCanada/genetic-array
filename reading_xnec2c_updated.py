@@ -1,74 +1,26 @@
 #!/usr/bin/env python3
-"""Convert one or more xnec2c radiation-pattern CSV files into .npz pattern files.
+"""Convert xnec2c radiation-pattern CSVs (--write-rdpat) into .npz element patterns.
 
-CSV columns (xnec2c export):
-    mhz, phi, theta, gain_total, gain_horiz, gain_vert, gain_rhcp, gain_lhcp
+Usage:
+    python3 reading_xnec2c_updated.py CSV [CSV ...] OUT [--mhz SPEC] [--split | --combined] [options]
+    SPEC (MHz): 10.5 | 10.5,12.0 | 8:10:0.1  (start:stop[:step], inclusive, step defaults to 0.5)
 
-Output arrays per frequency (matches the genetic-array pattern format):
-    data : (181, 360) float64  gain in dB; rows = theta 0..180°, cols = phi 0..359°
-                                missing/below-floor values set to -99.99
-    az   : (360,)   int64      0..359  (NEC phi; boresight at az=90 after reorientation)
-    el   : (181,)   int64      0..180  (NEC theta, degrees from zenith)
+Input CSV columns: mhz, phi, theta, gain_total, gain_horiz, gain_vert, gain_rhcp, gain_lhcp.
+Without --mhz, a single frequency is inferred from names like ttfd_10500kHz.csv or ttfd_10.5MHz.csv
+(disable with --no-name-hint); otherwise all frequencies are read. A frequency found in two CSVs is
+an error unless --force-merge.
 
-Azimuth convention
-------------------
-batch_genetic_solver.py evaluates np.interp(az_solver, az - 90, data[70]), so the
-antenna BORESIGHT must sit at az=90 in the output file.  nec_sd_generator.py places
-boresight on +y (NEC phi=90), so --boresight-phi defaults to 90 and no rotation is
-needed for standard SuperDARN models.  Use --boresight-phi if your model points
-elsewhere, and --mirror if left/right is swapped relative to the solver convention.
-
-Multi-file / multi-frequency workflow
---------------------------------------
-Any number of CSV files may be passed at once.  Each is streamed independently.
-Frequencies are collected across all files; a frequency that appears in more than
-one file is an error (--force-merge overrides and averages the grids).
-
-Frequency filtering (--mhz)
-----------------------------
-Accepts a single value, a comma-separated list, or a start:stop:step range (MHz):
-    --mhz 10.5              keep only 10.5 MHz
-    --mhz 10.5,12.0,14.0   keep those three frequencies
-    --mhz 10.5:14.5:0.5    10.5, 11.0, 11.5, …, 14.5
-
-Frequencies can also be inferred from filenames (see --no-name-hint).
-
-Output modes (--split / --combined)
-------------------------------------
---split (default)
-    One .npz per frequency:  <out>_<mhz>MHz.npz
-    If only one frequency is produced and <out> already ends in '.npz', that name
-    is used as-is (no suffix appended).
-    These files are directly usable as the 'antenna_pattern' argument to
-    batch_genetic_solver.py.
-
---combined
-    One .npz containing all frequencies with keys:
-        freqs         : (N,) float64  — frequency values in MHz, sorted ascending
-        data_<tag>    : (181,360)     — gain grid for that frequency
-        az            : (360,) int64  — shared azimuth axis
-        el            : (181,) int64  — shared elevation axis
-    <tag> is the MHz value formatted as an integer kHz (e.g. 10500 for 10.5 MHz),
-    matching the group-name convention used in results.hdf5.
-    batch_genetic_solver.py does not natively read this format; pass the file through
-    --split-combined (see below) or load it in a custom script.
-
-Usage examples
---------------
-    # Single CSV, all frequencies → one file per frequency
-    xnec2c_csv_to_npz.py pattern.csv out.npz
-
-    # Single CSV, one frequency → out.npz (no suffix when only one frequency)
-    xnec2c_csv_to_npz.py pattern.csv out.npz --mhz 10.5
-
-    # Multiple CSVs, each named like ttfd_10500kHz.csv → frequency inferred from name
-    xnec2c_csv_to_npz.py ttfd_*.csv out.npz
-
-    # Multiple CSVs with explicit frequency list, combined output
-    xnec2c_csv_to_npz.py f1.csv f2.csv f3.csv out.npz --mhz 10.5,12.0,14.0 --combined
-
-    # Range filter, split output (default)
-    xnec2c_csv_to_npz.py sweep.csv out.npz --mhz 10.5:14.5:0.5
+Output arrays: data (181, 360) dB, rows = theta 0..180 (from zenith), cols = az 0..359, missing
+cells = -99.99; az (360,); el (181,). The grid is rotated so boresight is at az = 90
+(--boresight-phi, --mirror).
+    --split (default)  one file per frequency, key 'data'
+        OUT is a directory : OUT/<prefix><kHz>kHz.npz
+        OUT is a file      : OUT (one frequency) or <OUT stem>_<kHz>kHz.npz
+    --combined         one file, keys data_<kHz>kHz (e.g. data_10500kHz), az, el, freqs (MHz)
+        OUT is a directory : OUT/<prefix>_allfreqs_kHz.npz
+        OUT is a file      : OUT if it ends in .npz, else OUT_allfreqs.npz
+Split files feed beam_corrections_updated.py and single-frequency solver runs; combined files feed
+multi-frequency batch_genetic_solver_updated.py runs.
 """
 import argparse
 import os
@@ -104,16 +56,7 @@ CHUNK_ROWS = 2_000_000       # CSV rows per streaming chunk
 # ---------------------------------------------------------------------------
 
 def parse_mhz_arg(raw):
-    """Parse --mhz into a sorted list of float MHz values.
-
-    Accepted forms
-    --------------
-    Single value  : "10.5"           → [10.5]
-    Comma list    : "10.5,12.0,14.0" → [10.5, 12.0, 14.0]
-    Range         : "10.5:14.5:0.5"  → [10.5, 11.0, 11.5, …, 14.5]
-                    Format is  start:stop:step  (all inclusive, MHz).
-                    step is optional and defaults to 0.5 MHz.
-    """
+    """Parse --mhz ('10.5', '10.5,12', or inclusive 'start:stop[:step]', step default 0.5) to sorted MHz floats."""
     raw = raw.strip()
 
     # Range form:  start:stop  or  start:stop:step
@@ -140,23 +83,10 @@ def parse_mhz_arg(raw):
 
 
 def freq_from_filename(path):
-    """Try to extract a *single* operating frequency in MHz from a CSV filename.
+    """Return the single frequency (MHz, 1-30) named in a CSV filename, or None.
 
-    Recognised patterns (case-insensitive):
-        ttfd_10500kHz.csv   → 10.5 MHz   (kHz integer, 4-6 digits)
-        ttfd_10.5MHz.csv    → 10.5 MHz   (decimal MHz)
-
-    A filename that describes a *sweep* rather than a single frequency is NOT
-    matched:
-        ttfd_8-10_100khz_step.csv  → None  (range 8-10, step 100 kHz — no hint)
-
-    The heuristic for "this looks like a step size, not a centre frequency":
-      - A kHz value below 1000 (i.e. < 1 MHz) is almost certainly a step size
-        or resolution, not an operating frequency.  SuperDARN HF is 8–20 MHz.
-      - A filename containing digits separated by a hyphen before the kHz/MHz
-        token (e.g. "8-10") signals a range; the token after is likely a step.
-
-    Returns float MHz or None if no confident single-frequency match is found.
+    Matches '<4-6 digits>kHz' or '<decimal>MHz'. Names containing a range such as '8-10'
+    (sweep files, e.g. ttfd_8-10_100khz_step.csv) return None.
     """
     name = os.path.basename(path)
 
@@ -190,32 +120,23 @@ def freq_from_filename(path):
 # ---------------------------------------------------------------------------
 
 def stream_convert(csv_path, gain_col, mhz_filter_set=None, chunk_rows=CHUNK_ROWS):
-    """Read a CSV in chunks and accumulate (sum, count) gain grids per frequency.
-
-    A full xnec2c export can contain tens of millions of rows.  Loading the whole
-    file and calling pivot_table builds large intermediate structures that can
-    exhaust memory.  Streaming in fixed-size chunks and accumulating into small
-    (181, 360) arrays keeps peak memory roughly constant regardless of file size.
+    """Stream an xnec2c CSV in chunks into one (181, 360) dB grid per frequency (constant memory).
 
     Parameters
     ----------
     csv_path : str
-        Path to the xnec2c CSV export.
     gain_col : str
-        Name of the gain column to read (e.g. 'gain_total').
+        e.g. 'gain_total'.
     mhz_filter_set : set of float, optional
-        If provided, only frequencies whose rounded value is within 1e-3 MHz of
-        any member of this set are accumulated.  Other rows are dropped as each
-        chunk is read, so they never accumulate in memory.
+        Keep only rows within 1e-3 MHz of a member; result keys snap to these values.
     chunk_rows : int
-        Number of CSV rows to read per chunk.
 
     Returns
     -------
-    data_by_freq : dict {float: np.ndarray (181, 360)}
-        Averaged gain grid for each frequency found (or filtered).
+    data_by_freq : dict {MHz: np.ndarray (181, 360)}
+        Duplicate cells averaged; missing cells and values below -99.99 set to -99.99.
     total_rows : int
-        Total number of data rows read (for diagnostics).
+        Rows read, before filtering.
     """
     # --- Peek at the header to find column names, tolerating stray spaces ---
     header = pd.read_csv(csv_path, nrows=0, skipinitialspace=True)
@@ -335,21 +256,10 @@ def stream_convert(csv_path, gain_col, mhz_filter_set=None, chunk_rows=CHUNK_ROW
 # ---------------------------------------------------------------------------
 
 def reorient(data, boresight_phi=90.0, mirror=False):
-    """Rotate (and optionally mirror) the azimuth axis so boresight lands at az=90.
+    """Roll a (181, 360) grid so NEC phi = boresight_phi (deg, rounded) lands at az = 90; optionally mirror about 90.
 
-    batch_genetic_solver.py evaluates np.interp(az_solver, az - 90, data[row]),
-    so az=90 must be the boresight direction in the output file.
-
-    Parameters
-    ----------
-    data : np.ndarray (181, 360)
-        Gain grid in NEC phi order (az 0..359).
-    boresight_phi : float
-        NEC phi angle (degrees) at which the antenna boresight points in the CSV.
-        Default 90 = +y, which is the nec_sd_generator.py convention; no roll needed.
-    mirror : bool
-        If True, reflect the azimuth axis about az=90 (swaps left and right).
-        Use this when the solver's azimuth convention is opposite to NEC's phi.
+    Downstream scripts read az - 90 as degrees from boresight. Default 90 (+y) matches the
+    borealis NEC generator, so no roll is applied.
     """
     # Roll the array by -shift columns so boresight_phi lands at column index 90.
     shift = int(round(boresight_phi - 90.0))
@@ -366,10 +276,9 @@ def reorient(data, boresight_phi=90.0, mirror=False):
 # ---------------------------------------------------------------------------
 
 def report_symmetry(data, half_width=60):
-    """Report the peak azimuth and left/right symmetry at the solver's elevation cut.
+    """Print the peak azimuth and left/right asymmetry (dB) of row COLAT_ROW within ±half_width deg of az = 90.
 
-    A perfectly symmetric element pattern has 0 dB asymmetry everywhere.
-    Large asymmetry at boresight suggests the boresight-phi or mirror flag is wrong.
+    A peak far from 90 or large asymmetry suggests a wrong --boresight-phi / --mirror.
     """
     row  = data[COLAT_ROW]
     k    = np.arange(0, half_width + 1)
@@ -386,17 +295,10 @@ def report_symmetry(data, half_width=60):
 # ---------------------------------------------------------------------------
 
 def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_xnec2c_outfile_'):
-    """Write one .npz file per frequency.
+    """Write one npz (keys data, az, el) per frequency, after reorient().
 
-    File naming
-    -----------
-    If out_stem is a directory (exists as one, or ends with os.sep):
-        <out_stem>/<prefix><mhz>MHz.npz   e.g. npz_files/ttfd_8.000MHz.npz
-
-    If out_stem looks like a file path:
-        Single frequency  → used as-is if it ends in .npz, else <stem>.npz
-        Multiple          → <stem>_<mhz>MHz.npz  (prefix is not applied in this
-                            case because the stem already names the file)
+    out_stem is a directory (exists or ends with '/'): <out_stem>/<prefix><kHz>kHz.npz
+    otherwise: out_stem (one frequency, .npz added if missing) or <stem>_<kHz>kHz.npz.
     """
     az    = np.arange(NPHI,   dtype=np.int64)
     el    = np.arange(NTHETA, dtype=np.int64)
@@ -426,25 +328,12 @@ def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_x
 
 
 def write_combined(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_xnec2c_outfile_allfreqs_'):
-    """Write all frequencies into a single .npz file.
+    """Write every frequency to one npz, after reorient().
 
-    Key layout
-    ----------
-    freqs         : (N,) float64  — sorted MHz values
-    az            : (360,) int64  — shared phi axis (0..359)
-    el            : (181,) int64  — shared theta axis (0..180)
-    data_<tag>    : (181,360) float64  — gain grid for that frequency
-                    <tag> = kHz as a zero-padded 5-digit integer,
-                    e.g. 10.5 MHz → data_10500
-
-    This matches the group-name convention used in results.hdf5 so a custom
-    loader can use the same key derivation:
-        tag = f'{int(freq_mhz * 1000):05d}'
-        data = npz[f'data_{tag}']
-
-    batch_genetic_solver.py expects a file with keys {data, az, el} only —
-    it does not read this combined format directly.  Pass individual frequency
-    files using --split (the default) for use with the solver.
+    Keys: data_<kHz>kHz (181, 360) e.g. data_10500kHz; az (360,); el (181,); freqs (N,) MHz.
+    Path: <out_stem>/<prefix>_allfreqs_kHz.npz if out_stem is a directory, else out_stem
+    (if it ends in .npz) or <out_stem>_allfreqs.npz. Read by batch_genetic_solver_updated.py
+    when more than one frequency is requested.
     """
     az    = np.arange(NPHI,   dtype=np.int64)
     el    = np.arange(NTHETA, dtype=np.int64)
@@ -513,6 +402,7 @@ def _round_mhz(v):
 # ---------------------------------------------------------------------------
 
 def parse_args():
+    """Parse CLI arguments; adds args.mhz_list (sorted MHz floats, or None)."""
     p = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter
@@ -633,6 +523,7 @@ def parse_args():
 # ---------------------------------------------------------------------------
 
 def main():
+    """Stream each CSV, merge per-frequency grids (checking duplicates), then write split or combined npz."""
     args = parse_args()
 
     # Build the frequency filter set for fast O(1) membership tests.
@@ -718,7 +609,7 @@ def main():
           + "(" + ", ".join(f"{f:.3f}" for f in sorted(all_data)) + " MHz)")
 
     # ------------------------------------------------------------------
-    # Pass 2: reorient and write output.
+    # Reorient and write output.
     # ------------------------------------------------------------------
     if args.mode == 'combined':
         write_combined(all_data, args.out, args.boresight_phi, args.mirror, prefix=args.prefix)

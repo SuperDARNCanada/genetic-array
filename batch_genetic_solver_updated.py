@@ -1,9 +1,24 @@
+"""Sweep GA criteria to find wide-beam transmit phases for a 16-antenna SuperDARN main array.
+
+Usage:
+    python3 batch_genetic_solver_updated.py PATTERN.npz OUTDIR FREQS [options]
+    FREQS in kHz: 10500 | 10500,12000 | 8000:10000:100
+
+Input  (from reading_xnec2c_updated.py; cut used: colatitude row 70 = 20 deg elevation)
+    one frequency  : split npz, key 'data' (181, 360)
+    several        : combined npz, keys 'data_<kHz>kHz' (e.g. data_10500kHz)
+Output (OUTDIR)
+    results_<kHz>kHz[_vN].hdf5 (or results_<first>_<last>kHz...), layout /<kHz>/<rip_sl_tw>/:
+        complex_phases, phases_deg, antenna_mags (n_trials, 16); penalties (n_trials,);
+        array_factor (n_trials, n_az) dB; grid (n_az,) deg; attrs ripple, sidelobe,
+        transition_width, fov_width, best_trial. Saved after each frequency.
+    Genetic_Solutions_*.png per combination and a per-frequency summary.
+"""
 import os
 
 import numpy as np
 import argparse
 import h5py
-import itertools
 
 from genetic_solver import GeneticSolver
 from plotting import plot_trials
@@ -17,60 +32,69 @@ BLUE = "\033[94m"
 RESET = "\033[0m"
 
 
-def save_dataset_to_hdf5(
-    outfile: str,
-    np_dataset: np.ndarray,
-    fov_width: float
-) -> None:
+def freq_to_khz(freq_hz: float) -> int:
+    """Hz -> integer kHz. Rounds (not truncates) so float noise can't turn 10500 into 10499."""
+    return int(round(freq_hz / 1000))
+
+
+def combo_group_name(ripple: float, sidelobe: float, width: float) -> str:
+    """HDF5 sub-group name for one parameter combination, e.g. 'rip5.00_sl-20.0_tw5.0'."""
+    return f"rip{ripple:.2f}_sl{sidelobe:.1f}_tw{width:.1f}"
+
+
+def _write_dataset(group, name, data, description, units):
+    """Create dataset `name` in `group` with 'description' and 'units' attributes."""
+    ds = group.create_dataset(name, data=data)
+    ds.attrs["description"] = description
+    ds.attrs["units"] = units
+
+
+def save_results_to_hdf5(outfile: str, records: list, fov_width: float) -> None:
+    """Append solver results to an HDF5 file (layout: /<freq kHz>/<combo>/<datasets>).
+
+    Parameters
+    ----------
+    outfile : str
+        HDF5 path, opened in append mode.
+    records : list of dict
+        One dict per parameter combination with keys: freq (Hz), ripple (dB), sidelobe (dB),
+        width (deg), weights (n_trials, n_antennas) complex, penalties (n_trials,),
+        gains (n_trials, n_az) dB, grid (n_az,) deg.
+    fov_width : float
+        FOV width in degrees, stored as an attribute on each combination group.
+    """
     with h5py.File(outfile, "a") as f:
-        for freq in np.unique(np_dataset["freq"]):
-            freq_name = f"{int(freq/1000):05d}"
-            freq_grp = f.require_group(freq_name)
-            freq_grp.attrs["freq_hz"] = freq
+        for rec in records:
+            freq_grp = f.require_group(f"{freq_to_khz(rec['freq']):05d}")
+            freq_grp.attrs["freq_hz"] = rec["freq"]
 
-            freq_rows = np_dataset[np_dataset["freq"] == freq]
+            g = freq_grp.create_group(combo_group_name(rec["ripple"], rec["sidelobe"], rec["width"]))
+            g.attrs["ripple"] = rec["ripple"]
+            g.attrs["sidelobe"] = rec["sidelobe"]
+            g.attrs["transition_width"] = rec["width"]
+            g.attrs["fov_width"] = fov_width
 
-            for row in freq_rows:
-                ripple = row["ripple"]
-                sidelobe = row["sidelobe"]
-                width = row["width"]
+            weights = np.asarray(rec["weights"], dtype=np.complex128)
+            penalties = np.asarray(rec["penalties"], dtype=np.float64)
+            g.attrs["best_trial"] = int(np.argmin(penalties))
 
-                combo_name = f"rip{ripple:.2f}_sl{sidelobe:.1f}_tw{width:.1f}"
-                g = freq_grp.create_group(combo_name)
-
-                # Save scalar attributes
-                g.attrs["ripple"] = ripple
-                g.attrs["sidelobe"] = sidelobe
-                g.attrs["transition_width"] = width
-                g.attrs["fov_width"] = fov_width
-
-                # Save datasets
-                ds = g.create_dataset("complex_phases", data=row["complex_phases"])
-                ds.attrs["description"] = "Best complex weights for each antenna, in the order of antenna index."
-                ds.attrs["units"] = "Complex numbers (magnitude and phase)"
-
-                ds = g.create_dataset("phases_deg", data=row["phases_deg"])
-                ds.attrs["description"] = "Best phase values for each antenna in degrees."
-                ds.attrs["units"] = "Degrees"
-
-                ds = g.create_dataset("antenna_mags", data=np.abs(row["complex_phases"]))
-                ds.attrs["description"] = "Best magnitude values for each antenna."
-                ds.attrs["units"] = "Linear"
-
-                ds = g.create_dataset("penalties", data=np.asarray(row["penalties"], dtype=np.float64))
-                ds.attrs["description"] = "Best penalty values for this solution."
-                ds.attrs["units"] = "Dimensionless"
-
-                ds = g.create_dataset("array_factor", data=np.asarray(row["array_factor"], dtype=np.float64))
-                ds.attrs["description"] = "Array factor values for each azimuth angle."
-                ds.attrs["units"] = "Dimensionless"
-
-                ds = g.create_dataset("grid", data=np.asarray(row["grid"], dtype=np.float64))
-                ds.attrs["description"] = "Azimuth angles for the grid."
-                ds.attrs["units"] = "Degrees"
+            _write_dataset(g, "complex_phases", weights,
+                           "Complex weights per trial (rows) and antenna index (columns).",
+                           "Complex (magnitude and phase)")
+            _write_dataset(g, "phases_deg", np.rad2deg(np.unwrap(np.angle(weights), axis=-1)),
+                           "Unwrapped phase per trial and antenna.", "Degrees")
+            _write_dataset(g, "antenna_mags", np.abs(weights),
+                           "Relative magnitude per trial and antenna (0 = not transmitting).", "Linear")
+            _write_dataset(g, "penalties", penalties,
+                           "GA penalty per trial (0 = all criteria met; lower is better).", "Dimensionless")
+            _write_dataset(g, "array_factor", np.asarray(rec["gains"], dtype=np.float64),
+                           "Far-field gain per trial: array factor x element factor.", "dB")
+            _write_dataset(g, "grid", np.asarray(rec["grid"], dtype=np.float64),
+                           "Azimuth grid for array_factor, CW from boresight.", "Degrees")
 
 
 def inspect_h5(filepath):
+    """Print every group, dataset, attribute and dataset value in an HDF5 file."""
     def print_node(name, obj):
         # Calculate indentation based on folder depth
         indent = "    " * name.count("/")
@@ -117,6 +141,7 @@ def inspect_h5(filepath):
 
 
 def parser():
+    """Parse CLI arguments. freqs (kHz) accepts single, comma-list and start:stop:step forms."""
     # Helper function to parse comma-separated lists of floats from arguments
     def comma_list(arg):
         try:
@@ -193,7 +218,7 @@ def parser():
     # Add mandatory arguments
     parser.add_argument('antenna_pattern', type=str, help='.npz file with antenna pattern data')
     parser.add_argument('outdir', type=str, help='directory to put results and plots in')
-    parser.add_argument('freqs', nargs='+', action=ParseFreqsAction, help='frequencies in kHz to optimize for (e.g. 8000, 9500 or 8000:10500:100)')
+    parser.add_argument('freqs', nargs='+', action=ParseFreqsAction, help='frequencies in kHz to optimize for single (freq), multiple (freq1,freq2,...), or range (start:stop:step)')
 
     args = parser.parse_args()
 
@@ -201,6 +226,7 @@ def parser():
 
 
 def main():
+    """For each frequency: run num_trials GA solves per (ripple, sidelobe, width), plot, and save to HDF5."""
     args = parser()
 
     assert 0.1 < args.resolution < 2.0, "--resolution invalid"
@@ -245,7 +271,7 @@ def main():
     passband = (left_bound, right_bound)
 
     def add_configuration(w, label):
-        """Add a set of weights with associated label for simulation."""
+        """Append weights w and its label to the current combination's lists."""
         weights.append(w)
         labels.append(label)
 
@@ -273,15 +299,29 @@ def main():
     else:
         num_trials = args.num_trials
 
-    # Make sure output directory exists else create it
-    out_dir = os.path.dirname(args.outdir)
-    if out_dir and not os.path.isdir(out_dir):
-        os.makedirs(out_dir, exist_ok=True)
+    # Make sure output directory exists else create it (works with or without a trailing slash)
+    out_dir = args.outdir
+    os.makedirs(out_dir, exist_ok=True)
 
-    print("{}Ripples: {}{}".format(GREEN,RESET,ripples))
-    print("{}Sidelobe Levels: {}{}".format(GREEN,RESET,sidelobe_levels))
-    print("{}Transition Widths: {}{}".format(GREEN,RESET,transition_widths))
-    print("{}Freqs: {}{}".format(GREEN,RESET,freqs))
+    # Pick the HDF5 output file up front so results can be saved after each frequency
+    if len(freqs) == 1:
+        base = os.path.join(out_dir, f'results_{freq_to_khz(freqs[0]):05d}kHz')
+    else:
+        base = os.path.join(out_dir, f'results_{freq_to_khz(freqs[0]):05d}_{freq_to_khz(freqs[-1]):05d}kHz')
+    outfile = f'{base}.hdf5'
+    if args.overwrite:
+        if os.path.exists(outfile):
+            os.remove(outfile)
+    else:
+        for version in range(1, 10000):  # if you have more than 10,000 versions of the same frequency, you have bigger problems
+            if not os.path.exists(outfile):
+                break
+            outfile = f'{base}_v{version}.hdf5'
+
+    print("{}Ripples [dB]: {}{}".format(GREEN,RESET,ripples))
+    print("{}Sidelobe Levels [dB]: {}{}".format(GREEN,RESET,sidelobe_levels))
+    print("{}Transition Widths [deg]: {}{}".format(GREEN,RESET,transition_widths))
+    print("{}Freqs [Hz]: {}{}".format(GREEN,RESET,freqs))
     print("{}Population Size: {}{}".format(GREEN,RESET,population_size))
     print("{}Number of Trials: {}{}".format(GREEN,RESET,num_trials))
 
@@ -298,6 +338,7 @@ def main():
         interp_data = np.power(10, interp_data / 20)
         best_weights = []
         best_penalties = []
+        records = []    # one entry per (ripple, sidelobe, width) combination, saved to HDF5
         perfect = False
         for ripple in ripples:
             print("{}Current Ripple:{} {:.3f} dB".format(BLUE, RESET, ripple))
@@ -306,7 +347,7 @@ def main():
             for sidelobe in sidelobe_levels:
                 print("{}Current Side Lobe:{} {:.3f} dB".format(BLUE, RESET, sidelobe))
                 for width in transition_widths:
-                    print("{}Current Transition Width:{} {:.3f} dB".format(BLUE, RESET, width))
+                    print("{}Current Transition Width:{} {:.3f} deg".format(BLUE, RESET, width))
                     weights = []
                     penalties = []
                     for trial in range(num_trials):
@@ -350,10 +391,21 @@ def main():
 
                     gains = [af[i, 0, :] for i in range(af.shape[0])]
 
+                    records.append({
+                        "freq": freq,
+                        "ripple": ripple,
+                        "sidelobe": sidelobe,
+                        "width": width,
+                        "weights": weights,
+                        "penalties": penalties,
+                        "gains": np.array(gains),
+                        "grid": azimuths,
+                    })
+
                     # Plot the results for this configuration
                     title = '{:.3f} MHz, {:.1f}dB Ripple, {:.1f}dB Peak Sidelobe, {:.1f} degree Transition Width, {} Antennas' \
                             ''.format(freq * 1e-6, ripple, sidelobe, width, num_antennas)
-                    filename = f'{out_dir}/Genetic_Solutions_{freq*1e-6:.3f}MHz_{ripple:.1f}ripple_{sidelobe:.1f}sidelobe_{width:.1f}width_{num_antennas}antennas.png'
+                    filename = os.path.join(out_dir, f'Genetic_Solutions_{freq_to_khz(freq):05d}kHz_{ripple:.1f}ripple_{sidelobe:.1f}sidelobe_{width:.1f}width_{num_antennas}antennas.png')
 
                     plot_trials(weights, gains, azimuths, title, filename,
                                 ripple, sidelobe, width,
@@ -367,8 +419,6 @@ def main():
         best_weights = np.array(best_weights)
         best_penalties = np.array(best_penalties)
 
-        best_weights_deg = np.rad2deg(np.unwrap(np.angle(best_weights), axis=-1))
-
         for s, w in zip(best_penalties, best_weights):
             variable_phases = np.rad2deg(np.unwrap(np.angle(w)))
             print(f"\n{RED}======== Completed Calculations Successfully ========{RESET}\n"
@@ -381,61 +431,10 @@ def main():
         gains = [af[i, 0, :] for i in range(af.shape[0])]
 
         # ------------------------------------------------------------
-        # Save the results to an HDF5 file
-        # ------------------------------------------------------------
-        base = f'{out_dir}/results_{int(freq/1000):05d}kHz'
-        outfile = f'{base}.hdf5'
-        if args.overwrite:
-            if os.path.exists(outfile):
-                os.remove(outfile)
-        else:
-            for version in range(1, 10000):  # if you have more than 10,000 versions of the same frequency, you have bigger problems
-                if not os.path.exists(outfile):
-                    break
-                outfile = f'{base}_v{version}.hdf5'
-        
-        # Generate all combinations in the exact order of nested loops
-        param_combos = list(
-            itertools.product(freqs, ripples, sidelobe_levels, transition_widths)
-        )
-
-        N = len(param_combos)
-        M = num_antennas       # Length of best_weights[i] and best_weights_deg[i]
-
-        # 2. Define the schema for the single np.ndarray
-        dataset_dtype = np.dtype([
-            ("freq", np.float64),
-            ("ripple", np.float64),
-            ("sidelobe", np.float64),
-            ("width", np.float64),
-            ("complex_phases", np.complex128, (M,)),
-            ("phases_deg", np.float64, (M,)),
-            ("penalties", object),      # Handles scalar float, 1D array, or varying lengths
-            ("array_factor", object),   # Matches length of azimuths for that freq
-            ("grid", object),           # Stores azimuths specific to that freq
-        ])
-
-        np_dataset = np.zeros(N, dtype=dataset_dtype)
-
-        for i, (freq, ripple, sidelobe, width) in enumerate(param_combos):
-            np_dataset[i]["freq"] = freq
-            np_dataset[i]["ripple"] = ripple
-            np_dataset[i]["sidelobe"] = sidelobe
-            np_dataset[i]["width"] = width
-            np_dataset[i]["complex_phases"] = best_weights
-            np_dataset[i]["phases_deg"] = best_weights_deg
-            np_dataset[i]["penalties"] = best_penalties
-            np_dataset[i]["array_factor"] = gains
-            np_dataset[i]["grid"] = azimuths
-        
-        save_dataset_to_hdf5(outfile, np_dataset, right_bound - left_bound)
-
-        # ------------------------------------------------------------
         # Plot the results for this configuration and individual freq
         # ------------------------------------------------------------
         title = '{:.3f} MHz'.format(freq * 1e-6)
-        filename = '{}/Genetic_Solutions_{:.1f}MHz_{}antennas.png' \
-                   ''.format(out_dir, freq * 1e-6, num_antennas)
+        filename = os.path.join(out_dir, f'Genetic_Solutions_{freq_to_khz(freq):05d}kHz_{num_antennas}antennas.png')
         plot_trials(best_weights, gains, azimuths, title, filename,
                                         ripple, sidelobe, width,
                                         show_ripple=args.plot_show_ripple,
@@ -445,12 +444,15 @@ def main():
                                         show_polar=args.plot_show_polar,
                                         vlines=vlines)
 
+        # ------------------------------------------------------------
+        # Save this frequency's results (per-frequency saves keep finished work if a long run dies)
+        # ------------------------------------------------------------
+        save_results_to_hdf5(outfile, records, right_bound - left_bound)
+        print(f"{GREEN}Saved {len(records)} combination(s) for {freq_to_khz(freq):05d} kHz to:{RESET} {outfile}")
+
     # If the user requested to inspect the HDF5 file, print its contents
-    # Note that if running multiple frequencies, this will only inspect the last frequency's output file.
     if args.inspect_h5:
         inspect_h5(outfile)
 
-
 if __name__ == '__main__':
     main()
-

@@ -1,67 +1,29 @@
 #!/usr/bin/env python3
-"""Compute beam-direction corrections for the combined main/interferometer receive beams.
- 
-Background
-----------
-SuperDARN uses two co-located arrays:
-  - Main array   : 16 antennas driven with phase weights optimised by batch_genetic_solver.py.
-                   Phase-only weights steer and broaden the transmit beam.  On receive, the same
-                   array is swept through discrete beam directions using a linear phase taper
-                   (window * linear_phase).
-  - Interferometer (intf): 4 antennas with a simple linear phase taper.  Cross-correlating with
-                   the main beam gives elevation angle; the XCF (cross-correlation function) beam
-                   is the product of the two patterns.
- 
-The *nominal* beam direction phi_d is the steering angle passed to linear_phase.  Because the
-element pattern and the window both distort the array factor, the *actual* median power direction
-of the combined beam differs from phi_d.  This script sweeps phi_d over the full scan range,
-finds the true median direction for each beam product (ACF = main auto-correlation, XCF =
-main x interferometer cross-correlation), and prints the corrected steering angles to use in
-operations so each beam centre lands where intended.
- 
-Usage
------
-    python beam_corrections.py pattern.npz outdir 12000 --weights results.hdf5
-    python beam_corrections.py pattern.npz outdir 12000           # falls back to cached_weights()
- 
-Positional arguments
---------------------
-    pattern    : .npz element pattern from reading_xnec2c.py
-                 Required keys: data (181, 360) dB gain, az (360,) phi 0-359, el (181,) theta 0-180
-    outdir     : directory for output plots (created if missing)
-    freq_khz   : operating frequency in kHz (e.g. 12000 for 12 MHz)
- 
-Optional arguments
-------------------
-    --weights PATH          HDF5 file from batch_genetic_solver.py.  The group named after freq_khz
-                            is used; the row with the lowest penalty is selected automatically
-                            unless --weights-index is given.  Omitting this falls back to the
-                            hard-coded cached_weights() table.
-    --weights-index INT     Force a specific row (trial) from the HDF5 weights group.
-    --spacing FLOAT         Antenna centre-to-centre spacing in metres (default 12.8016 m).
-    --resolution FLOAT      Azimuth grid step for all pattern evaluations, in degrees (default 0.01°).
-                            Finer resolution gives a more accurate median but is slower.
-    --colat FLOAT           Colatitude cut of the element pattern to use, in degrees from zenith
-                            (default 70° = 20° elevation).  Row index is found by nearest-neighbour
-                            search in the 'el' array.
-    --window STR            Amplitude taper applied to the main receive array.  Controls the trade-
-                            off between sidelobe suppression and main-lobe width.
-                            Choices: chebyshev30 (30 dB SLL, default), hamming40 (40 dB SLL), none.
-    --dir-min FLOAT         Start of the steering-angle sweep, degrees (default -45°).
-    --dir-max FLOAT         End of the steering-angle sweep, degrees (default +45°).
-    --dir-step FLOAT        Step size of the sweep, degrees (default 0.1°).
-    --num-beams INT         Number of operational beam directions to compute corrections for
-                            (default 24).  These are evenly spaced with --beam-sep between them,
-                            centred on boresight.
-    --beam-sep FLOAT        Nominal angular separation between adjacent beams, degrees (default 3.24°).
-    --plot-direction FLOAT  One steering direction (degrees) at which to save a detailed pattern
-                            plot showing all three beam products (default -3.24°).
- 
-Outputs (saved to outdir)
--------------------------
-    el_directivities.png        : Pattern plot at --plot-direction showing D_t, Main, Intf, Main-Intf.
-    adjusted_beam_directions.png: Scatter/correction plot of nominal vs. true median direction.
-    stdout                      : Corrected steering angles for XCFs and ACFs for each beam index.
+"""Receive-beam steering corrections for wide-beam transmit operation.
+
+With a wide transmit beam, the peak of each combined beam drifts from its nominal receive
+direction. This script sweeps the nominal direction, finds the median (50 % power) azimuth of
+each combined beam's main lobe, then inverts that curve to give the steering angles that put
+each beam where intended. Combined beams use the transmit pattern as an amplitude envelope:
+    ACF : |main_rx * tx|^2     main = 16 antennas, receive window * linear phase
+    XCF : (main_rx * tx) * conj(intf * tx)     intf = 4 antennas, linear phase
+All patterns include the NEC element pattern at --colat.
+
+Usage:
+    python3 beam_corrections_updated.py PATTERN.npz OUTDIR FREQ_KHZ [options]
+    python3 beam_corrections_updated.py PATTERN.npz OUTDIR --weights RESULTS.hdf5 [options]
+
+Inputs
+    PATTERN.npz  split npz from reading_xnec2c_updated.py: data (181, 360) dB, az, el
+    FREQ_KHZ     kHz (10500 | 10500,12000 | start:stop:step); weights from cached_weights()
+    --weights    batch_genetic_solver HDF5; its frequency groups replace FREQ_KHZ. Per frequency,
+                 --combo / --weights-index pick the weights (default: lowest penalty)
+Outputs (OUTDIR)
+    el_directivities_up.png          patterns at --plot-direction
+    adjusted_beam_directions_up.png  nominal vs median direction
+    stdout                           corrected XCF and ACF steering angles per beam
+
+Status: main() still treats FREQ_KHZ as a single value and fails; see docs/suggested_fixes.md.
 """
 # TODO: update above header with SDC default values
 
@@ -69,6 +31,7 @@ import argparse
 import os
 
 import h5py
+import json
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy.signal
@@ -114,16 +77,12 @@ PLOT_COLORS = ['tab:blue', 'tab:orange', 'tab:green']
 # ---------------------------------------------------------------------------
  
 def cached_weights(num_antennas, freq_khz: int):
-    """Return hard-coded fallback complex weights for a supported frequency.
- 
-    The weights were previously produced by batch_genetic_solver.py and are
-    stored here for reproducibility when the HDF5 results file is unavailable.
-    Prefer --weights results.hdf5 for any new run.
- 
-    If the stored list is half-length (8 values for a 16-antenna array) it is
-    mirrored to produce a symmetric set.  If the values are real they are
-    interpreted as phase angles in degrees and converted to unit-magnitude
-    complex phasors via exp(-j * phi).
+    """Hard-coded fallback weights (16 antennas) for freq_khz; also in data/cached_weights_complex.json.
+
+    Stored lists may be complex (returned as is) or real phases in degrees (returned as
+    exp(-1j*phase)); half-length lists are mirrored. Prefer --weights for new runs.
+
+    Raises KeyError if freq_khz isn't cached, ValueError if num_antennas != 16.
     """
     cached_values_16_antennas = {
         12000: [
@@ -164,27 +123,60 @@ def cached_weights(num_antennas, freq_khz: int):
     return phases
 
 
-def load_weights(path, freq_khz, index=None):
-    """Load complex transmit weights from a batch_genetic_solver.py HDF5 output.
- 
-    The HDF5 file is organised as one group per frequency, named with a
-    zero-padded kHz integer (e.g. '10500' for 10.5 MHz).  Within each group:
-        complex_phases : (num_trials, num_antennas) complex128  — optimised weights
-        penalties      : (num_trials,) float64                  — GA penalty score (0 = perfect)
- 
-    If index is None, the row with the minimum penalty is used automatically.
+def load_weights(path, freq_khz, index=None, combo=None):
+    """Load one set of complex transmit weights from a batch_genetic_solver HDF5 file.
+
+    Supported layouts (all still exist on disk):
+        current : /<kHz>/<combo>/complex_phases (n_trials, n_ant), penalties (n_trials,)
+        older   : /<kHz>/<combo>/complex_phases (n_ant,),          penalties (1,)
+        legacy  : /<kHz>/complex_phases (n_rows, n_ant),           penalties (n_rows,)
+
+    Parameters
+    ----------
+    path : str
+        HDF5 results file.
+    freq_khz : int
+        Frequency group to read, e.g. 10500.
+    index : int, optional
+        Row (trial) within the chosen combination. Default: lowest penalty.
+    combo : str, optional
+        Combination sub-group, e.g. 'rip5.00_sl-20.0_tw5.0'. Default: the combination
+        containing the lowest penalty. Not valid for the legacy layout.
+
+    Returns
+    -------
+    np.ndarray, shape (n_ant,), complex
     """
     with h5py.File(path, 'r') as f:
-        group = f'{freq_khz:05d}'  # e.g. freq_khz=10500 → group name '10500'
+        group = f'{int(freq_khz):05d}'
         if group not in f:
             raise KeyError(f"Group '{group}' not in {path}; available: {list(f.keys())}")
-        weights = f[group]['complex_phases'][:]  # shape: (num_trials, num_antennas)
-        penalties = f[group]['penalties'][:]     # shape: (num_trials,)
- 
+        freq_grp = f[group]
+
+        if 'complex_phases' in freq_grp:  # legacy flat layout
+            if combo is not None:
+                raise ValueError(f"{path} uses the legacy flat layout; --combo is not applicable")
+            source, label = freq_grp, group
+        else:
+            combos = sorted(k for k in freq_grp if isinstance(freq_grp[k], h5py.Group))
+            if not combos:
+                raise KeyError(f"No combination groups under '{group}' in {path}")
+            if combo is None:
+                combo = min(combos, key=lambda k: np.min(freq_grp[k]['penalties'][:]))
+            elif combo not in freq_grp:
+                raise KeyError(f"Combination '{combo}' not in '{group}'; available: {combos}")
+            source, label = freq_grp[combo], f'{group}/{combo}'
+
+        weights = np.atleast_2d(source['complex_phases'][:])
+        penalties = np.atleast_1d(source['penalties'][:])
+
     if index is None:
         index = int(np.argmin(penalties))  # pick the trial with the lowest penalty
- 
-    print(f'Using weights row {index} of {len(weights)} (penalty {penalties[index]:.3f}) from {path}')
+    elif not 0 <= index < len(weights):
+        raise IndexError(f"--weights-index {index} out of range for '{label}' ({len(weights)} rows)")
+
+    print(f'Using weights row {index} of {len(weights)} (penalty {penalties[index]:.3f}) '
+          f'from {path}:/{label}')
     return weights[index]  # shape: (num_antennas,)
 
 
@@ -193,34 +185,26 @@ def load_weights(path, freq_khz, index=None):
 # ---------------------------------------------------------------------------
  
 def calculate_directivities(weights, freq, antenna_spacing, angular_res, normalize=False):
-    """Compute the array factor (in dB) for one or more sets of complex weights.
- 
-    The array is assumed to be a uniform linear array (ULA) along the x-axis.
-    Element positions are assigned as 0, spacing, 2*spacing, … so the phase
-    reference is the first element.
- 
+    """Horizon-cut array factor (dB) for each weight set; positions 0, d, 2d, ... (no element pattern).
+
     Parameters
     ----------
-    weights : list of np.ndarray, each shape (num_antennas,), complex
-        One entry per beam/configuration to evaluate simultaneously.
+    weights : sequence of np.ndarray, (n_antennas,) complex
+        All sets must have the same length.
     freq : float
-        Operating frequency in Hz.
+        Hz.
     antenna_spacing : float
-        Element spacing in metres.
+        Metres.
     angular_res : float
-        Azimuth grid step in degrees.
+        Azimuth step, degrees.
     normalize : bool
-        If True, subtract the peak value from each pattern so the maximum is 0 dB.
-        Useful for comparing beam shapes independent of absolute gain level.
- 
+        Subtract max(|dB|) from each pattern (shifts the level only; callers renormalize later).
+
     Returns
     -------
-    directivities : list of np.ndarray, shape (num_az,)
-        Array factor in dB for each weight set.
-    azimuths : np.ndarray, shape (num_az,)
-        Azimuth angles in degrees, from -90 to +90.
-    els : np.ndarray, shape (1,)
-        Elevation cut used (always [0] = horizon).
+    directivities : list of np.ndarray, (n_az,) dB
+    azimuths : np.ndarray, (n_az,) degrees, -90 to 90 (exclusive)
+    els : np.ndarray, [0]
     """
     # Uniform linear array: positions at 0, d, 2d, …, (N-1)*d metres.
     antenna_positions = np.arange(len(weights[0])) * antenna_spacing
@@ -246,21 +230,61 @@ def calculate_directivities(weights, freq, antenna_spacing, angular_res, normali
 # ---------------------------------------------------------------------------
  
 def parse_args():
+    """Parse CLI arguments; args.freq_khz is returned as a sorted list of int kHz."""
+    class ParseFreqsAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            freqs = []
+            for item in values:
+                # Support comma-separated inputs like "100,200,300" as well
+                for token in item.split(","):
+                    token = token.strip()
+                    if not token:
+                        continue
+                    if ":" in token:
+                        parts = token.split(":")
+                        if len(parts) != 3:
+                            raise argparse.ArgumentTypeError(
+                                f"Range '{token}' must be in 'start:stop:step' format"
+                            )
+                        try:
+                            start, stop, step = map(float, parts)
+                        except ValueError:
+                            raise argparse.ArgumentTypeError(
+                                f"Range '{token}' must contain numeric values"
+                            )
+                        if step == 0:
+                            raise argparse.ArgumentTypeError("Step cannot be zero")
+                        eps = step * 1e-9
+                        freqs.extend(np.arange(start, stop + eps, step).tolist())
+                    else:
+                        try:
+                            freqs.append(float(token))
+                        except ValueError:
+                            raise argparse.ArgumentTypeError(
+                                f"Invalid frequency value: '{token}'"
+                            )
+            setattr(namespace, self.dest, freqs)
+
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
  
     # --- Positional (required) arguments ---
     p.add_argument('pattern',
-                   help='.npz element pattern (keys: data, az, el) from xnec2c_csv_to_npz.py')
+                   help='.npz element pattern (keys: data, az, el) from reading_xnec2c.py')
     p.add_argument('outdir',
                    help='directory for output plots (created if missing)')
-    p.add_argument('freq_khz', type=int,
-                   help='operating frequency in kHz (e.g. 12000 for 12 MHz)')
- 
+    # p.add_argument('freq_khz', type=int,
+    #                help='operating frequency in kHz (e.g. 12000 for 12 MHz)')
+    p.add_argument('freq_khz', nargs='*', action=ParseFreqsAction, help='frequencies in kHz to optimize for single (freq), multiple (freq1,freq2,...), or range (start:stop:step)')
+
+
     # --- Weight source ---
     p.add_argument('--weights',
                    help='results.hdf5 from batch_genetic_solver.py (default: use cached_weights())')
     p.add_argument('--weights-index', type=int,
                    help='row index in the HDF5 group to use (default: row with lowest penalty)')
+    p.add_argument('--combo',
+                   help='HDF5 combination sub-group to use, e.g. rip5.00_sl-20.0_tw5.0 '
+                        '(default: combination containing the lowest penalty)')
  
     # --- Array geometry ---
     p.add_argument('--spacing', type=float, default=15.24,
@@ -307,6 +331,24 @@ def parse_args():
     assert 2.0 < args.spacing < 20.0,      '--spacing must be in (2, 20) metres'
     assert args.dir_min < args.dir_max and args.dir_step > 0, '--dir-* values are inconsistent'
  
+    # --weights overrides freq_khz: the HDF5 frequency groups define what gets processed.
+    # Without --weights, freq_khz is required (cached_weights() is keyed by integer kHz).
+    if args.weights:
+        if not os.path.isfile(args.weights):
+            p.error(f"--weights file not found: {args.weights}")
+        with h5py.File(args.weights, 'r') as f:
+            file_freqs = sorted(int(k) for k in f.keys() if k.isdigit())
+        if not file_freqs:
+            p.error(f"no frequency groups found in {args.weights}")
+        if args.freq_khz:
+            print(f"Note: freq_khz {args.freq_khz} ignored; using frequencies from {args.weights}")
+        args.freq_khz = file_freqs
+    elif not args.freq_khz:
+        p.error("the following arguments are required: freq_khz (unless --weights is specified)")
+    else:
+        args.freq_khz = sorted({int(round(k)) for k in args.freq_khz})
+
+
     return args
 
 
@@ -315,12 +357,13 @@ def parse_args():
 # ---------------------------------------------------------------------------
  
 def main():
+    """Sweep steering directions, find median beam directions, save plots, print corrections."""
     args = parse_args()
     os.makedirs(args.outdir, exist_ok=True)  # create outdir if it doesn't exist
  
     # --- Unpack commonly used parameters for readability ---
     freq_khz = args.freq_khz
-    freq = freq_khz * 1000.0  # convert kHz → Hz for array_factor calculations
+    freq = [i * 1000.0 for i in freq_khz]  # convert kHz → Hz for array_factor calculations
     spacing = args.spacing
     angular_res = args.resolution
     window = WINDOWS[args.window]  # amplitude taper array, shape (NUM_ANTENNAS,)
@@ -337,7 +380,7 @@ def main():
     # -----------------------------------------------------------------
     if args.weights:
         # Load the best-penalty weights from the genetic-solver HDF5 output.
-        main_weights = load_weights(args.weights, freq_khz, args.weights_index)
+        main_weights = load_weights(args.weights, freq_khz, args.weights_index, args.combo)
     else:
         # Fall back to hard-coded weights if no file is provided.
         main_weights = cached_weights(NUM_ANTENNAS, freq_khz)
