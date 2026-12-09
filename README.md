@@ -1,6 +1,6 @@
 # genetic-array
 
-This is a simple package for computing wide beam patterns for SuperDARN arrays.
+This is a simple package for computing wide beam patterns for SuperDARN arrays. This specific branch, legacy, is for Remington's original code.
 
 ## Contents
 
