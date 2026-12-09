@@ -1,8 +1,11 @@
 """Sweep GA criteria to find wide-beam transmit phases for a 16-antenna SuperDARN main array.
 
 Usage:
-    python3 batch_genetic_solver_updated.py PATTERN.npz OUTDIR FREQS [options]
+    python3 batch_genetic_solver_updated.py PATTERN.npz OUTDIR [FREQS] [options]
     FREQS in kHz: 10500 | 10500,12000 | 8000:10000:100
+    Without FREQS, frequencies come from the PATTERN filename (..._10500kHz.npz,
+    ..._08000-10000kHz_step100kHz.npz, ..._10500-14500kHz_3freqs.npz) and must match the
+    frequencies stored in the file ('freqs' array and data_<kHz>kHz keys), else the run stops.
 
 Input  (from reading_xnec2c_updated.py; cut used: colatitude row 70 = 20 deg elevation)
     one frequency  : split npz, key 'data' (181, 360)
@@ -15,6 +18,7 @@ Output (OUTDIR)
     Genetic_Solutions_*.png per combination and a per-frequency summary.
 """
 import os
+import re
 
 import numpy as np
 import argparse
@@ -35,6 +39,77 @@ RESET = "\033[0m"
 def freq_to_khz(freq_hz: float) -> int:
     """Hz -> integer kHz. Rounds (not truncates) so float noise can't turn 10500 into 10499."""
     return int(round(freq_hz / 1000))
+
+
+_RANGE_STEP_RE = re.compile(r'(\d{4,})-(\d{4,})kHz_step(\d+)kHz\.npz$', re.IGNORECASE)
+_RANGE_COUNT_RE = re.compile(r'(\d{4,})-(\d{4,})kHz_(\d+)freqs\.npz$', re.IGNORECASE)
+_SINGLE_RE = re.compile(r'(\d{4,})kHz\.npz$', re.IGNORECASE)
+
+
+def npz_freqs_khz(npz) -> list:
+    """Frequencies (int kHz, sorted) stored in an npz from reading_xnec2c_updated.py.
+
+    Uses the 'freqs' array (MHz). For combined files it must agree with the data_<kHz>kHz keys.
+    Returns [] if the file stores no frequency (split files written before 'freqs' was added).
+    """
+    key_khz = sorted(int(k[5:-3]) for k in npz.files if re.fullmatch(r'data_\d+kHz', k))
+    if 'freqs' not in npz.files:
+        if key_khz:
+            raise ValueError(f"combined npz has data_<kHz>kHz keys but no 'freqs' array")
+        return []
+    stored = sorted(int(round(f * 1000)) for f in np.atleast_1d(npz['freqs']))
+    if key_khz and key_khz != stored:
+        raise ValueError(f"npz 'freqs' {stored} kHz disagree with data keys {key_khz} kHz")
+    if not key_khz and 'data' not in npz.files:
+        raise ValueError("npz has neither 'data' nor data_<kHz>kHz keys")
+    return stored
+
+
+def freqs_from_npz_name(path: str) -> list:
+    """Frequencies (kHz) from an npz filename, verified against the file contents.
+
+    Filename forms written by reading_xnec2c_updated.py:
+        ..._08000-10000kHz_step100kHz.npz  range (inclusive)
+        ..._10500-14500kHz_3freqs.npz      uneven list: endpoints and count only
+        ..._10500kHz.npz                   single frequency
+    Exits with an error if the name has no frequency or does not match the stored frequencies.
+    """
+    name = os.path.basename(path)
+    with np.load(path) as npz:
+        try:
+            stored = npz_freqs_khz(npz)
+        except ValueError as e:
+            raise SystemExit(f"{RED}{path}: {e}{RESET}")
+
+    if m := _RANGE_STEP_RE.search(name):
+        start, stop, step = map(int, m.groups())
+        if step <= 0 or stop < start:
+            raise SystemExit(f"{RED}{name}: bad range in filename{RESET}")
+        from_name = list(range(start, stop + 1, step))
+        if from_name[-1] != stop:
+            raise SystemExit(f"{RED}{name}: step {step} kHz does not land on stop {stop} kHz{RESET}")
+    elif m := _RANGE_COUNT_RE.search(name):
+        start, stop, count = map(int, m.groups())
+        # Name only gives endpoints and count; the list itself comes from the file.
+        if stored and (stored[0], stored[-1], len(stored)) != (start, stop, count):
+            raise SystemExit(f"{RED}{name}: filename says {start}-{stop} kHz x{count}, file holds "
+                             f"{stored[0]}-{stored[-1]} kHz x{len(stored)}{RESET}")
+        from_name = stored
+    elif m := _SINGLE_RE.search(name):
+        from_name = [int(m.group(1))]
+    else:
+        raise SystemExit(f"{RED}No FREQS given and no frequency in filename '{name}'. "
+                         f"Pass FREQS (kHz) explicitly.{RESET}")
+
+    if not stored:
+        raise SystemExit(f"{RED}{name}: file stores no frequency, so the filename ({from_name} kHz) "
+                         f"cannot be verified. Regenerate it with reading_xnec2c_updated.py or pass "
+                         f"FREQS (kHz) explicitly.{RESET}")
+    if from_name != stored:
+        raise SystemExit(f"{RED}{name}: filename frequencies {from_name} kHz do not match the file "
+                         f"contents {stored} kHz{RESET}")
+    print(f"{GREEN}Freqs from filename (verified against npz contents) [kHz]:{RESET} {from_name}")
+    return [float(k) for k in from_name]
 
 
 def combo_group_name(ripple: float, sidelobe: float, width: float) -> str:
@@ -218,7 +293,8 @@ def parser():
     # Add mandatory arguments
     parser.add_argument('antenna_pattern', type=str, help='.npz file with antenna pattern data')
     parser.add_argument('outdir', type=str, help='directory to put results and plots in')
-    parser.add_argument('freqs', nargs='+', action=ParseFreqsAction, help='frequencies in kHz to optimize for single (freq), multiple (freq1,freq2,...), or range (start:stop:step)')
+    parser.add_argument('freqs', nargs='*', action=ParseFreqsAction, help='frequencies in kHz to optimize for single (freq), multiple (freq1,freq2,...), or range (start:stop:step). '
+                        'If omitted, taken from the npz filename (e.g. ..._08000-10000kHz_step100kHz.npz) and verified against the file contents')
 
     args = parser.parse_args()
 
@@ -276,6 +352,8 @@ def main():
         labels.append(label)
 
     # Common mode frequencies and other args converted from argparse to variables used in main()
+    if not args.freqs:
+        args.freqs = freqs_from_npz_name(args.antenna_pattern)
     freqs = [x * 1000 for x in args.freqs]  # Hz
 
     if args.ripple is None:
@@ -328,9 +406,9 @@ def main():
     for freq in freqs:
         print("{}{}======== Current Frequency:{} {:.3f} MHz {}========{}".format("\n",RED, RESET,freq * 1e-6,RED,RESET))
         el_factor = np.load(args.antenna_pattern)
-        if len(freqs) > 1:
-            key = f"data_{int(round(freq * 1e-3)):05d}kHz"
-        else:
+        # Combined files hold data_<kHz>kHz keys (also when only one frequency is requested); split files hold 'data'
+        key = f"data_{freq_to_khz(freq):05d}kHz"
+        if key not in el_factor.files:
             key = "data"
         interp_data = np.interp(azimuths, el_factor['az'] - 90,
                                 el_factor[key][70])  # 70 is the colatitude, in degrees

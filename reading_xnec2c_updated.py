@@ -13,12 +13,12 @@ an error unless --force-merge.
 Output arrays: data (181, 360) dB, rows = theta 0..180 (from zenith), cols = az 0..359, missing
 cells = -99.99; az (360,); el (181,). The grid is rotated so boresight is at az = 90
 (--boresight-phi, --mirror).
-    --split (default)  one file per frequency, key 'data'
+    --split (default)  one file per frequency, keys data, az, el, freqs (1,) MHz
         OUT is a directory : OUT/<prefix><kHz>kHz.npz
         OUT is a file      : OUT (one frequency) or <OUT stem>_<kHz>kHz.npz
     --combined         one file, keys data_<kHz>kHz (e.g. data_10500kHz), az, el, freqs (MHz)
-        OUT is a directory : OUT/<prefix>_allfreqs_kHz.npz
-        OUT is a file      : OUT if it ends in .npz, else OUT_allfreqs.npz
+        OUT is a directory : OUT/<prefix><start>-<stop>kHz_step<step>kHz.npz
+        OUT is a file      : OUT if it ends in .npz, else OUT_<start>-<stop>kHz_step<step>kHz.npz
 Split files feed beam_corrections_updated.py and single-frequency solver runs; combined files feed
 multi-frequency batch_genetic_solver_updated.py runs.
 """
@@ -295,7 +295,7 @@ def report_symmetry(data, half_width=60):
 # ---------------------------------------------------------------------------
 
 def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_xnec2c_outfile_'):
-    """Write one npz (keys data, az, el) per frequency, after reorient().
+    """Write one npz (keys data, az, el, freqs (1,) MHz) per frequency, after reorient().
 
     out_stem is a directory (exists or ends with '/'): <out_stem>/<prefix><kHz>kHz.npz
     otherwise: out_stem (one frequency, .npz added if missing) or <stem>_<kHz>kHz.npz.
@@ -322,7 +322,8 @@ def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_x
                 path = f'{stem}_{int(round(f * 1000)):05d}kHz.npz'
 
         _ensure_dir(path)
-        np.savez(path, data=data, az=az, el=el)
+        # freqs (1,) MHz lets batch_genetic_solver_updated.py verify the kHz in the filename.
+        np.savez(path, data=data, az=az, el=el, freqs=np.array([f], dtype=np.float64))
         _print_summary(path, f, data, az, el)
         report_symmetry(data)
 
@@ -331,8 +332,9 @@ def write_combined(data_by_freq, out_stem, boresight_phi, mirror, prefix='readin
     """Write every frequency to one npz, after reorient().
 
     Keys: data_<kHz>kHz (181, 360) e.g. data_10500kHz; az (360,); el (181,); freqs (N,) MHz.
-    Path: <out_stem>/<prefix>_allfreqs_kHz.npz if out_stem is a directory, else out_stem
-    (if it ends in .npz) or <out_stem>_allfreqs.npz. Read by batch_genetic_solver_updated.py
+    Path: <out_stem>/<prefix><range_tag>.npz if out_stem is a directory, else out_stem
+    (if it ends in .npz) or <out_stem>_<range_tag>.npz, where range_tag comes from
+    _freq_range_tag() (e.g. 08000-10000kHz_step100kHz). Read by batch_genetic_solver_updated.py
     when more than one frequency is requested.
     """
     az    = np.arange(NPHI,   dtype=np.int64)
@@ -342,12 +344,14 @@ def write_combined(data_by_freq, out_stem, boresight_phi, mirror, prefix='readin
     # Determine whether out_stem should be treated as a directory.
     is_dir = os.path.isdir(out_stem) or out_stem.endswith(os.sep)
 
+    range_tag = _freq_range_tag(freqs)   # e.g. '08000-10000kHz_step100kHz'
+
     if is_dir:
-        # Directory mode: always use prefix + frequency as the filename.
-        path = os.path.join(out_stem, f'{prefix}_allfreqs_kHz.npz')
+        # Directory mode: prefix + start/stop/step as the filename.
+        path = os.path.join(out_stem, f'{prefix}{range_tag}.npz')
     else:
-        # File-stem mode: original behaviour, prefix not applied.
-        path  = out_stem if out_stem.lower().endswith('.npz') else f'{out_stem}_allfreqs.npz'
+        # File-stem mode: explicit .npz used as-is, otherwise append the range tag.
+        path  = out_stem if out_stem.lower().endswith('.npz') else f'{out_stem}_{range_tag}.npz'
 
     arrays = {'az': az, 'el': el, 'freqs': np.array(freqs, dtype=np.float64)}
     for f in freqs:
@@ -390,6 +394,20 @@ def _print_summary(path, f_mhz, data, az, el):
     print(f"{GREEN}{path}:{RESET}  {int(round(f_mhz * 1000)):05d} kHz  "
           f"data={data.shape} {data.dtype}  min={data.min():.2f}  max={data.max():.2f}  "
           f"az={az.shape}[{az.min()}..{az.max()}]  el={el.shape}")
+
+
+def _freq_range_tag(freqs):
+    """Filename tag from sorted MHz freqs: '<start>-<stop>kHz_step<step>kHz' in kHz.
+
+    Single frequency -> '10500kHz'. Uneven spacing -> '<start>-<stop>kHz_<N>freqs'.
+    """
+    khz = [int(round(f * 1000)) for f in freqs]
+    if len(khz) == 1:
+        return f'{khz[0]:05d}kHz'
+    steps = set(np.diff(khz).tolist())
+    if len(steps) == 1:
+        return f'{khz[0]:05d}-{khz[-1]:05d}kHz_step{steps.pop()}kHz'
+    return f'{khz[0]:05d}-{khz[-1]:05d}kHz_{len(khz)}freqs'
 
 
 def _round_mhz(v):
@@ -437,7 +455,7 @@ def parse_args():
         help='Write all frequencies into a single .npz with keys data_<kHz>, az, el, '
              'freqs.  Useful for archiving; not directly read by batch_genetic_solver.py.'
     )
-    p.set_defaults(mode='split')
+    p.set_defaults(mode='combined')
 
     # --- Frequency filter ---
     p.add_argument(
@@ -482,7 +500,7 @@ def parse_args():
 
     # --- Output prefix (split mode, directory output) ---
     p.add_argument(
-        '--prefix', default='reading_xnec2c_outfile',
+        '--prefix', default='reading_xnec2c_outfile_',
         help='Filename prefix used when writing split files into a directory.\n'
              'Output filenames become <outdir>/<prefix><mhz>MHz.npz.\n'
              'Example: --prefix ttfd_  →  npz_files/ttfd_8.000MHz.npz\n'
@@ -611,12 +629,12 @@ def main():
     # ------------------------------------------------------------------
     # Reorient and write output.
     # ------------------------------------------------------------------
-    if args.mode == 'combined':
-        write_combined(all_data, args.out, args.boresight_phi, args.mirror, prefix=args.prefix)
-    else:
-        # Default: --split
+    if args.mode == 'split':
         write_split(all_data, args.out, args.boresight_phi, args.mirror,
-                    prefix=args.prefix)
+                            prefix=args.prefix)
+    else:
+        # Default: --combined
+        write_combined(all_data, args.out, args.boresight_phi, args.mirror, prefix=args.prefix)
 
 
 if __name__ == "__main__":

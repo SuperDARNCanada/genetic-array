@@ -14,16 +14,15 @@ Usage:
     python3 beam_corrections_updated.py PATTERN.npz OUTDIR --weights RESULTS.hdf5 [options]
 
 Inputs
-    PATTERN.npz  split npz from reading_xnec2c_updated.py: data (181, 360) dB, az, el
+    PATTERN.npz  from reading_xnec2c_updated.py: combined (data_<kHz>kHz keys) for several
+                 frequencies, or split (data (181, 360) dB) for its one frequency; plus az, el
     FREQ_KHZ     kHz (10500 | 10500,12000 | start:stop:step); weights from cached_weights()
-    --weights    batch_genetic_solver HDF5; its frequency groups replace FREQ_KHZ. Per frequency,
-                 --combo / --weights-index pick the weights (default: lowest penalty)
-Outputs (OUTDIR)
-    el_directivities_up.png          patterns at --plot-direction
-    adjusted_beam_directions_up.png  nominal vs median direction
-    stdout                           corrected XCF and ACF steering angles per beam
-
-Status: main() still treats FREQ_KHZ as a single value and fails; see docs/suggested_fixes.md.
+    --weights    batch_genetic_solver HDF5. FREQ_KHZ selects its frequency groups (default: all).
+                 Per frequency, --combo / --weights-index pick the weights (default: lowest penalty)
+Outputs (OUTDIR), per frequency:
+    El_Directivities_<kHz>kHz_<direction>deg_<window>.png   patterns at the sweep direction nearest --plot-direction
+    Adjusted_Beam_Directions_<kHz>kHz_<window>.png              nominal vs median direction
+    stdout   corrected XCF and ACF steering angles per beam
 """
 # TODO: update above header with SDC default values
 
@@ -135,8 +134,10 @@ def load_weights(path, freq_khz, index=None, combo=None):
     ----------
     path : str
         HDF5 results file.
-    freq_khz : int
-        Frequency group to read, e.g. 10500.
+    freq_khz : int, float or str
+        Frequency to read, e.g. 10500, 10500.0 or '10500'. Matched to the group by integer
+        value, so zero-padded group names ('08000') and unpadded ones ('8000') both work.
+        A one-element list is accepted; a longer list raises TypeError.
     index : int, optional
         Row (trial) within the chosen combination. Default: lowest penalty.
     combo : str, optional
@@ -147,10 +148,20 @@ def load_weights(path, freq_khz, index=None, combo=None):
     -------
     np.ndarray, shape (n_ant,), complex
     """
+    # Accept a scalar, or a one-element list (args.freq_khz is a list after parse_args()).
+    if isinstance(freq_khz, (list, tuple, np.ndarray)):
+        if len(freq_khz) != 1:
+            raise TypeError(f"load_weights takes one frequency, got {list(freq_khz)} kHz; "
+                            f"call it once per frequency")
+        freq_khz = freq_khz[0]
+    target = int(round(float(freq_khz)))
+
     with h5py.File(path, 'r') as f:
-        group = f'{int(freq_khz):05d}'
-        if group not in f:
-            raise KeyError(f"Group '{group}' not in {path}; available: {list(f.keys())}")
+        # Frequency groups are named by kHz, zero-padded to 5 digits by batch_genetic_solver_updated.py.
+        groups = {int(k): k for k in f.keys() if k.isdigit()}
+        if target not in groups:
+            raise KeyError(f"No group for {target} kHz in {path}; available kHz: {sorted(groups)}")
+        group = groups[target]
         freq_grp = f[group]
 
         if 'complex_phases' in freq_grp:  # legacy flat layout
@@ -331,7 +342,7 @@ def parse_args():
     assert 2.0 < args.spacing < 20.0,      '--spacing must be in (2, 20) metres'
     assert args.dir_min < args.dir_max and args.dir_step > 0, '--dir-* values are inconsistent'
  
-    # --weights overrides freq_khz: the HDF5 frequency groups define what gets processed.
+    # With --weights, freq_khz (if given) selects groups from the file, else every group is used.
     # Without --weights, freq_khz is required (cached_weights() is keyed by integer kHz).
     if args.weights:
         if not os.path.isfile(args.weights):
@@ -341,8 +352,14 @@ def parse_args():
         if not file_freqs:
             p.error(f"no frequency groups found in {args.weights}")
         if args.freq_khz:
-            print(f"Note: freq_khz {args.freq_khz} ignored; using frequencies from {args.weights}")
-        args.freq_khz = file_freqs
+            # freq_khz selects frequencies from the file; each must have a group.
+            wanted = sorted({int(round(k)) for k in args.freq_khz})
+            missing = [k for k in wanted if k not in file_freqs]
+            if missing:
+                p.error(f"freq_khz {missing} not in {args.weights}; available kHz: {file_freqs}")
+            args.freq_khz = wanted
+        else:
+            args.freq_khz = file_freqs
     elif not args.freq_khz:
         p.error("the following arguments are required: freq_khz (unless --weights is specified)")
     else:
@@ -357,13 +374,55 @@ def parse_args():
 # ---------------------------------------------------------------------------
  
 def main():
-    """Sweep steering directions, find median beam directions, save plots, print corrections."""
+    """For each frequency: sweep steering directions, find median beam directions, save plots, print corrections."""
     args = parse_args()
     os.makedirs(args.outdir, exist_ok=True)  # create outdir if it doesn't exist
- 
-    # --- Unpack commonly used parameters for readability ---
-    freq_khz = args.freq_khz
-    freq = [i * 1000.0 for i in freq_khz]  # convert kHz → Hz for array_factor calculations
+
+    # Check up front that the pattern file covers every requested frequency, so a long
+    # multi-frequency run doesn't stop part-way through.
+    with np.load(args.pattern) as nec_data:
+        for freq_khz in args.freq_khz:
+            pattern_key(nec_data, freq_khz, args.pattern, len(args.freq_khz))
+    if not args.weights:
+        for freq_khz in args.freq_khz:
+            try:
+                cached_weights(NUM_ANTENNAS, freq_khz)
+            except KeyError as e:
+                raise SystemExit(e.args[0])
+
+    print(f'Frequencies [kHz]: {args.freq_khz}')
+    for freq_khz in args.freq_khz:
+        print(f'\n======== {freq_khz / 1000:.3f} MHz ========')
+        process_frequency(args, freq_khz)
+
+
+def pattern_key(nec_data, freq_khz, path, n_freqs):
+    """Key in the element-pattern npz to use for freq_khz.
+
+    Combined files (reading_xnec2c_updated.py --combined) hold data_<kHz>kHz keys. Split files
+    hold one 'data' array and (since 'freqs' was added) the frequency it belongs to.
+    Raises SystemExit if the file has no pattern for freq_khz.
+    """
+    key = f'data_{freq_khz:05d}kHz'
+    if key in nec_data.files:
+        return key
+    if 'data' not in nec_data.files:
+        stored = sorted(k[5:-3] for k in nec_data.files if k.startswith('data_'))
+        raise SystemExit(f'{path} has no pattern for {freq_khz} kHz; available kHz: {stored}')
+    if 'freqs' in nec_data.files:
+        stored = int(round(float(np.atleast_1d(nec_data['freqs'])[0]) * 1000))
+        if stored != freq_khz:
+            raise SystemExit(f'{path} is the {stored} kHz pattern, not {freq_khz} kHz. Use a combined '
+                             f'npz (reading_xnec2c_updated.py --combined) for several frequencies.')
+    elif n_freqs > 1:
+        raise SystemExit(f'{path} is a split npz with no stored frequency, so it cannot be used for '
+                         f'several frequencies. Use a combined npz (reading_xnec2c_updated.py --combined).')
+    return 'data'
+
+
+def process_frequency(args, freq_khz):
+    """Run the steering sweep for one frequency (int kHz): save its plots and print its corrections."""
+    freq = freq_khz * 1000.0      # convert kHz → Hz for array_factor calculations
     spacing = args.spacing
     angular_res = args.resolution
     window = WINDOWS[args.window]  # amplitude taper array, shape (NUM_ANTENNAS,)
@@ -371,6 +430,8 @@ def main():
     # Sweep of nominal steering directions to evaluate.  The small +dir_step/2
     # offset prevents arange from dropping dir_max due to floating-point rounding.
     directions = np.arange(args.dir_min, args.dir_max + args.dir_step / 2, args.dir_step)
+    # Sweep direction closest to --plot-direction (gets the detailed pattern plot).
+    plot_idx = int(np.argmin(np.abs(directions - args.plot_direction)))
  
     # Common azimuth grid for all pattern evaluations and plots.
     az_grid = np.arange(-90, 90, angular_res)  # shape: (num_az,)
@@ -392,17 +453,20 @@ def main():
     # single driven element in the array environment (ground screen, mutual
     # coupling included).  We extract the constant-elevation cut at --colat.
  
-    nec_data = np.load(args.pattern)  # keys: 'data' (181,360), 'az' (360,), 'el' (181,)
+    # keys: 'data' or data_<kHz>kHz (181,360), 'az' (360,), 'el' (181,)
+    with np.load(args.pattern) as nec_data:
+        key = pattern_key(nec_data, freq_khz, args.pattern, len(args.freq_khz))
+        el_deg, az_deg, pattern_db = nec_data['el'], nec_data['az'], nec_data[key]
 
     # Find the row index in 'el' closest to the requested colatitude.
     # e.g. colat=70° → el index 70 → 20° elevation.
-    colat_idx = int(np.argmin(np.abs(nec_data['el'] - args.colat)))
+    colat_idx = int(np.argmin(np.abs(el_deg - args.colat)))
  
     # Interpolate the dB gain row onto az_grid.
     # nec_data['az'] runs 0–359 with boresight at az=90 (after xnec2c_csv_to_npz.py reorientation).
     # Subtracting 90 maps the boresight to 0°, so np.interp aligns it with the
     # az_grid that also runs relative to boresight at 0°.
-    interp_data = np.interp(az_grid, nec_data['az'] - 90, nec_data['data'][colat_idx, :])
+    interp_data = np.interp(az_grid, az_deg - 90, pattern_db[colat_idx, :])
  
     # Normalise so the element pattern peaks at 0 dB.
     # This makes the combined beam relative rather than absolute, which is
@@ -555,9 +619,8 @@ def main():
         # -----------------------------------------------------------------
         # Diagnostic pattern plot at the requested steering direction
         # -----------------------------------------------------------------
-        # Save a detailed plot only for the direction nearest --plot-direction.
-        # The 0.05° tolerance handles floating-point steps in the direction array.
-        if np.abs(direction - args.plot_direction) < 0.05:
+        # Save a detailed plot only for the sweep direction nearest --plot-direction.
+        if direction == directions[plot_idx]:
             fig, ax = plt.subplots(1, 1, figsize=(6, 4))
             ax.yaxis.grid(visible=True)
             fig.tight_layout()
@@ -581,10 +644,13 @@ def main():
             # Vertical line at the nominal (commanded) steering direction.
             ax.axvline(direction, c='black')
             ax.set_ylim(-40)   # clip the y-axis at -40 dB to hide deep nulls
-            ax.set_title('')
+            ax.set_title(f'{freq * 1e-6:.3f} MHz, steered to {direction:.2f} deg')
             ax.set_ylabel('Relative Power [dB]')
             ax.legend(loc='upper right')
-            plt.savefig(f'{args.outdir}/el_directivities_up.png', dpi=300, bbox_inches='tight')
+            filename = os.path.join(args.outdir, f'El_Directivities_{freq_khz:05d}kHz_'
+                                                 f'{direction:.2f}deg_{args.window}.png')
+            plt.savefig(filename, dpi=300, bbox_inches='tight')
+            print(f'Saved {filename}')
             plt.close()
  
     # -----------------------------------------------------------------
@@ -604,7 +670,10 @@ def main():
     ax.legend([r'$\phi_d$', 'Main', 'Main-Intf'])
     ax.set_xlabel(r'Nominal Receiver Beam Direction, $\phi_d$ [degrees]')
     ax.set_ylabel('Median Combined Beam Direction [degrees]')
-    plt.savefig(f'{args.outdir}/adjusted_beam_directions_up.png', dpi=300, bbox_inches='tight')
+    ax.set_title(f'{freq * 1e-6:.3f} MHz')
+    filename = os.path.join(args.outdir, f'Adjusted_Beam_Directions_{freq_khz:05d}kHz_{args.window}.png')
+    plt.savefig(filename, dpi=300, bbox_inches='tight')
+    print(f'Saved {filename}')
     plt.close()
  
     # -----------------------------------------------------------------
@@ -620,11 +689,11 @@ def main():
     # angle that makes the cross-beam centre land on each nominal direction.
     # np.interp inverts the correction curve: input = desired output, output = required input.
     new_directions = np.round(np.interp(nominal_directions, pointing_diffs[:, -1], directions), decimals=1)
-    print(f'XCFs: {new_directions}')
+    print(f'{freq_khz:05d} kHz XCFs: {new_directions}')
  
     # ACF correction: same procedure using the main-array ACF column (index 0).
     new_directions = np.round(np.interp(nominal_directions, pointing_diffs[:, 0], directions), decimals=1)
-    print(f'ACFs: {new_directions}')
+    print(f'{freq_khz:05d} kHz ACFs: {new_directions}')
 
 if __name__ == '__main__':
     main()
