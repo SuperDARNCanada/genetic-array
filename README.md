@@ -1,6 +1,6 @@
 # genetic-array
 
-This is a simple package for computing wide beam patterns for SuperDARN arrays.
+This is a simple package for computing wide beam patterns for SuperDARN arrays. This specific branch, legacy_param_update, is Reminton's original code tweaked to take input parameters. This makes it easier to run data and verify new changes without needing to edit hard coded values.
 
 ## Contents
 
