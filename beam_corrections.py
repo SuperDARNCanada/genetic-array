@@ -10,11 +10,11 @@ each beam where intended. Combined beams use the transmit pattern as an amplitud
 All patterns include the NEC element pattern at --colat.
 
 Usage:
-    python3 beam_corrections_updated.py PATTERN.npz OUTDIR FREQ_KHZ [options]
-    python3 beam_corrections_updated.py PATTERN.npz OUTDIR --weights RESULTS.hdf5 [options]
+    python3 beam_corrections.py PATTERN.npz OUTDIR FREQ_KHZ [options]
+    python3 beam_corrections.py PATTERN.npz OUTDIR --weights RESULTS.hdf5 [options]
 
 Inputs
-    PATTERN.npz  from reading_xnec2c_updated.py: combined (data_<kHz>kHz keys) for several
+    PATTERN.npz  from reading_xnec2c.py: combined (data_<kHz>kHz keys) for several
                  frequencies, or split (data (181, 360) dB) for its one frequency; plus az, el
     FREQ_KHZ     kHz (10500 | 10500,12000 | start:stop:step); weights from cached_weights()
     --weights    batch_genetic_solver HDF5. FREQ_KHZ selects its frequency groups (default: all).
@@ -157,7 +157,7 @@ def load_weights(path, freq_khz, index=None, combo=None):
     target = int(round(float(freq_khz)))
 
     with h5py.File(path, 'r') as f:
-        # Frequency groups are named by kHz, zero-padded to 5 digits by batch_genetic_solver_updated.py.
+        # Frequency groups are named by kHz, zero-padded to 5 digits by batch_genetic_solver.py.
         groups = {int(k): k for k in f.keys() if k.isdigit()}
         if target not in groups:
             raise KeyError(f"No group for {target} kHz in {path}; available kHz: {sorted(groups)}")
@@ -399,7 +399,7 @@ def main():
 def pattern_key(nec_data, freq_khz, path, n_freqs):
     """Key in the element-pattern npz to use for freq_khz.
 
-    Combined files (reading_xnec2c_updated.py --combined) hold data_<kHz>kHz keys. Split files
+    Combined files (reading_xnec2c.py --combined) hold data_<kHz>kHz keys. Split files
     hold one 'data' array and (since 'freqs' was added) the frequency it belongs to.
     Raises SystemExit if the file has no pattern for freq_khz.
     """
@@ -413,10 +413,10 @@ def pattern_key(nec_data, freq_khz, path, n_freqs):
         stored = int(round(float(np.atleast_1d(nec_data['freqs'])[0]) * 1000))
         if stored != freq_khz:
             raise SystemExit(f'{path} is the {stored} kHz pattern, not {freq_khz} kHz. Use a combined '
-                             f'npz (reading_xnec2c_updated.py --combined) for several frequencies.')
+                             f'npz (reading_xnec2c.py --combined) for several frequencies.')
     elif n_freqs > 1:
         raise SystemExit(f'{path} is a split npz with no stored frequency, so it cannot be used for '
-                         f'several frequencies. Use a combined npz (reading_xnec2c_updated.py --combined).')
+                         f'several frequencies. Use a combined npz (reading_xnec2c.py --combined).')
     return 'data'
 
 

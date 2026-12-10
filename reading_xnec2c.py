@@ -2,7 +2,7 @@
 """Convert xnec2c radiation-pattern CSVs (--write-rdpat) into .npz element patterns.
 
 Usage:
-    python3 reading_xnec2c_updated.py CSV [CSV ...] OUT [--mhz SPEC] [--split | --combined] [options]
+    python3 reading_xnec2c.py CSV [CSV ...] OUT [--mhz SPEC] [--split | --combined] [options]
     SPEC (MHz): 10.5 | 10.5,12.0 | 8:10:0.1  (start:stop[:step], inclusive, step defaults to 0.5)
 
 Input CSV columns: mhz, phi, theta, gain_total, gain_horiz, gain_vert, gain_rhcp, gain_lhcp.
@@ -13,14 +13,14 @@ an error unless --force-merge.
 Output arrays: data (181, 360) dB, rows = theta 0..180 (from zenith), cols = az 0..359, missing
 cells = -99.99; az (360,); el (181,). The grid is rotated so boresight is at az = 90
 (--boresight-phi, --mirror).
-    --split (default)  one file per frequency, keys data, az, el, freqs (1,) MHz
+    --split one file per frequency, keys data, az, el, freqs (1,) MHz
         OUT is a directory : OUT/<prefix><kHz>kHz.npz
         OUT is a file      : OUT (one frequency) or <OUT stem>_<kHz>kHz.npz
-    --combined         one file, keys data_<kHz>kHz (e.g. data_10500kHz), az, el, freqs (MHz)
+    --combined (default) one file, keys data_<kHz>kHz (e.g. data_10500kHz), az, el, freqs (MHz)
         OUT is a directory : OUT/<prefix><start>-<stop>kHz_step<step>kHz.npz
         OUT is a file      : OUT if it ends in .npz, else OUT_<start>-<stop>kHz_step<step>kHz.npz
-Split files feed beam_corrections_updated.py and single-frequency solver runs; combined files feed
-multi-frequency batch_genetic_solver_updated.py runs.
+Split files feed beam_corrections.py and single-frequency solver runs; combined files feed
+multi-frequency batch_genetic_solver.py runs.
 """
 import argparse
 import os
@@ -322,7 +322,7 @@ def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_x
                 path = f'{stem}_{int(round(f * 1000)):05d}kHz.npz'
 
         _ensure_dir(path)
-        # freqs (1,) MHz lets batch_genetic_solver_updated.py verify the kHz in the filename.
+        # freqs (1,) MHz lets batch_genetic_solver.py verify the kHz in the filename.
         np.savez(path, data=data, az=az, el=el, freqs=np.array([f], dtype=np.float64))
         _print_summary(path, f, data, az, el)
         report_symmetry(data)
@@ -334,7 +334,7 @@ def write_combined(data_by_freq, out_stem, boresight_phi, mirror, prefix='readin
     Keys: data_<kHz>kHz (181, 360) e.g. data_10500kHz; az (360,); el (181,); freqs (N,) MHz.
     Path: <out_stem>/<prefix><range_tag>.npz if out_stem is a directory, else out_stem
     (if it ends in .npz) or <out_stem>_<range_tag>.npz, where range_tag comes from
-    _freq_range_tag() (e.g. 08000-10000kHz_step100kHz). Read by batch_genetic_solver_updated.py
+    _freq_range_tag() (e.g. 08000-10000kHz_step100kHz). Read by batch_genetic_solver.py
     when more than one frequency is requested.
     """
     az    = np.arange(NPHI,   dtype=np.int64)

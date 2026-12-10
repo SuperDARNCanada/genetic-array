@@ -1,13 +1,13 @@
 """Sweep GA criteria to find wide-beam transmit phases for a 16-antenna SuperDARN main array.
 
 Usage:
-    python3 batch_genetic_solver_updated.py PATTERN.npz OUTDIR [FREQS] [options]
+    python3 batch_genetic_solver.py PATTERN.npz OUTDIR [FREQS] [options]
     FREQS in kHz: 10500 | 10500,12000 | 8000:10000:100
     Without FREQS, frequencies come from the PATTERN filename (..._10500kHz.npz,
     ..._08000-10000kHz_step100kHz.npz, ..._10500-14500kHz_3freqs.npz) and must match the
     frequencies stored in the file ('freqs' array and data_<kHz>kHz keys), else the run stops.
 
-Input  (from reading_xnec2c_updated.py; cut used: colatitude row 70 = 20 deg elevation)
+Input  (from reading_xnec2c.py; cut used: colatitude row 70 = 20 deg elevation)
     one frequency  : split npz, key 'data' (181, 360)
     several        : combined npz, keys 'data_<kHz>kHz' (e.g. data_10500kHz)
 Output (OUTDIR)
@@ -47,7 +47,7 @@ _SINGLE_RE = re.compile(r'(\d{4,})kHz\.npz$', re.IGNORECASE)
 
 
 def npz_freqs_khz(npz) -> list:
-    """Frequencies (int kHz, sorted) stored in an npz from reading_xnec2c_updated.py.
+    """Frequencies (int kHz, sorted) stored in an npz from reading_xnec2c.py.
 
     Uses the 'freqs' array (MHz). For combined files it must agree with the data_<kHz>kHz keys.
     Returns [] if the file stores no frequency (split files written before 'freqs' was added).
@@ -68,7 +68,7 @@ def npz_freqs_khz(npz) -> list:
 def freqs_from_npz_name(path: str) -> list:
     """Frequencies (kHz) from an npz filename, verified against the file contents.
 
-    Filename forms written by reading_xnec2c_updated.py:
+    Filename forms written by reading_xnec2c.py:
         ..._08000-10000kHz_step100kHz.npz  range (inclusive)
         ..._10500-14500kHz_3freqs.npz      uneven list: endpoints and count only
         ..._10500kHz.npz                   single frequency
@@ -103,7 +103,7 @@ def freqs_from_npz_name(path: str) -> list:
 
     if not stored:
         raise SystemExit(f"{RED}{name}: file stores no frequency, so the filename ({from_name} kHz) "
-                         f"cannot be verified. Regenerate it with reading_xnec2c_updated.py or pass "
+                         f"cannot be verified. Regenerate it with reading_xnec2c.py or pass "
                          f"FREQS (kHz) explicitly.{RESET}")
     if from_name != stored:
         raise SystemExit(f"{RED}{name}: filename frequencies {from_name} kHz do not match the file "

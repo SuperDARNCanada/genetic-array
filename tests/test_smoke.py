@@ -39,18 +39,18 @@ def pipeline(tmp_path_factory):
     split_dir, comb_dir = tmp / "split", tmp / "combined"
     split_dir.mkdir()
     comb_dir.mkdir()
-    run_script("reading_xnec2c_updated.py", csv, split_dir, "--split", "--prefix", "ttfd_")
-    run_script("reading_xnec2c_updated.py", csv, comb_dir, "--combined", "--prefix", "ttfd")
+    run_script("reading_xnec2c.py", csv, split_dir, "--split", "--prefix", "ttfd_")
+    run_script("reading_xnec2c.py", csv, comb_dir, "--combined", "--prefix", "ttfd")
 
     # No trailing slash on the output dirs: regression test for the old dirname() bug.
     single_out, multi_out = tmp / "solve_single", tmp / "solve_multi"
-    run_script("batch_genetic_solver_updated.py", split_dir / "ttfd_10500kHz.npz", single_out, "10500", *SOLVER_ARGS)
-    run_script("batch_genetic_solver_updated.py", comb_dir / COMBINED_NAME, multi_out, "10500,12000",
+    run_script("batch_genetic_solver.py", split_dir / "ttfd_10500kHz.npz", single_out, "10500", *SOLVER_ARGS)
+    run_script("batch_genetic_solver.py", comb_dir / COMBINED_NAME, multi_out, "10500,12000",
                *SOLVER_ARGS)
     # No FREQS: taken from the filename and verified against the npz contents.
     auto_single_out, auto_multi_out = tmp / "auto_single", tmp / "auto_multi"
-    run_script("batch_genetic_solver_updated.py", split_dir / "ttfd_12000kHz.npz", auto_single_out, *SOLVER_ARGS)
-    run_script("batch_genetic_solver_updated.py", comb_dir / COMBINED_NAME, auto_multi_out, *SOLVER_ARGS)
+    run_script("batch_genetic_solver.py", split_dir / "ttfd_12000kHz.npz", auto_single_out, *SOLVER_ARGS)
+    run_script("batch_genetic_solver.py", comb_dir / COMBINED_NAME, auto_multi_out, *SOLVER_ARGS)
     return {
         "split_dir": split_dir,
         "combined": comb_dir / COMBINED_NAME,
@@ -85,14 +85,9 @@ def test_solver_freqs_from_filename(pipeline):
 def test_solver_rejects_filename_mismatch(pipeline, tmp_path):
     """A filename whose frequencies disagree with the stored ones stops the run."""
     import shutil
-    import subprocess
-    import sys
     bad = tmp_path / "ttfd_10500kHz.npz"
     shutil.copy(pipeline["split_dir"] / "ttfd_12000kHz.npz", bad)   # holds 12000 kHz
-    from conftest import REPO
-    proc = subprocess.run([sys.executable, str(REPO / "batch_genetic_solver_updated.py"), str(bad),
-                           str(tmp_path / "out"), *SOLVER_ARGS], cwd=REPO, capture_output=True, text=True)
-    assert proc.returncode != 0
+    proc = run_script("batch_genetic_solver.py", bad, tmp_path / "out", *SOLVER_ARGS, expect_fail=True)
     assert "do not match" in proc.stderr + proc.stdout
 
 
@@ -129,8 +124,8 @@ def test_solver_multi_freq_keeps_each_frequency(pipeline):
 
 
 def test_load_weights_reads_solver_output(pipeline):
-    """beam_corrections_updated.load_weights picks one 16-antenna phase-only weight set per frequency."""
-    from beam_corrections_updated import load_weights
+    """beam_corrections.load_weights picks one 16-antenna phase-only weight set per frequency."""
+    from beam_corrections import load_weights
     for khz in FREQS_KHZ:
         w = load_weights(str(pipeline["multi_h5"]), int(khz))
         assert w.shape == (16,) and np.iscomplexobj(w)
@@ -143,14 +138,14 @@ def test_load_weights_reads_solver_output(pipeline):
 
 def test_beam_corrections_cli(pipeline, tmp_path):
     """Full beam_corrections run on single-frequency solver output (coarse grid for speed)."""
-    proc = run_script("beam_corrections_updated.py", pipeline["split_10500"], tmp_path, "--weights", pipeline["single_h5"],
+    proc = run_script("beam_corrections.py", pipeline["split_10500"], tmp_path, "--weights", pipeline["single_h5"],
                       "--resolution", "0.1", "--dir-step", "1.0")
     assert "XCFs:" in proc.stdout and "ACFs:" in proc.stdout
 
 
 def test_beam_corrections_cli_multifreq(pipeline, tmp_path):
     """One run over every frequency in a combined npz + multi-frequency HDF5: per-frequency plots and corrections."""
-    proc = run_script("beam_corrections_updated.py", pipeline["combined"], tmp_path, "--weights", pipeline["multi_h5"],
+    proc = run_script("beam_corrections.py", pipeline["combined"], tmp_path, "--weights", pipeline["multi_h5"],
                       "--resolution", "0.1", "--dir-step", "1.0", "--plot-direction", "-3")   # nearest sweep direction is -2.92
     for khz in FREQS_KHZ:
         assert f"{khz} kHz XCFs:" in proc.stdout and f"{khz} kHz ACFs:" in proc.stdout
