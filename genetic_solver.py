@@ -1,19 +1,23 @@
 """Adaptive genetic algorithm for phase-only wide-beam synthesis of a linear array.
 
-Known deviations and bugs relative to the source paper are documented in docs/genetic_solver_review.md.
+Follows Boeringer, Werner & Machuga (2005): tournament selection, fractional crossover, uniform
+mutation (Eq. 7, ranges per Eq. 9), and a supervisor that adapts mutation rate, mutation range and
+crossover count every 8 iterations (§III-E, Table I). Runs are reproducible from a seed.
+Deliberate deviations: the cost is in dB (not linear magnitude, Eq. 5), on a grid even in degrees
+(not sin θ, Eq. 6), and the stop rule differs (see GeneticSolver.find_weights).
+Review notes and status: docs/genetic_solver_review.md.
 """
 import copy
-import random
 import numpy as np
 from scipy.constants import speed_of_light as c
-import matplotlib.pyplot as plt
 
 
 class GeneticSolver:
     """Optimize per-antenna phases so the far field meets a passband-ripple / sidelobe mask.
 
     Based on Boeringer, Werner & Machuga (2005), IEEE TAP 53(1), doi:10.1109/TAP.2004.838800.
-    The solver runs in __init__; read results from .weights and .best_penalty.
+    The solver runs in __init__; read results from .weights and .best_penalty. It stops when the
+    penalty reaches 0, after max_iterations, or when the penalty stalls (see find_weights).
 
     Parameters
     ----------
@@ -33,21 +37,41 @@ class GeneticSolver:
     angles : np.ndarray
         Azimuth grid, degrees. Use 0..90 for symmetric problems (the solver then mirrors phases).
     pop_size : int
-        Population size; must be >= 10 (the tournament sample size).
-    element_factor : np.ndarray
-        Linear element pattern on `angles`. Required in practice (None raises).
+        Population size; must be >= num_candidates.
+    element_factor : np.ndarray, optional
+        Linear element pattern on `angles`. None means isotropic (all ones).
     bad_antennas : list of int, optional
         Non-transmitting antenna indices; any entry makes the problem asymmetric.
+    seed : int or np.random.SeedSequence, optional
+        Seeds np.random.default_rng, the solver's only source of randomness. The same seed and
+        inputs give identical results. None draws fresh entropy (not reproducible).
+    max_iterations : int
+        Hard cap on GA iterations.
+    stall_iterations, stall_tol : int, float
+        Stop if the best penalty improved by no more than stall_tol (relative) over the last
+        stall_iterations iterations (checked every stall_iterations iterations).
+    num_best, num_candidates : int
+        Tournament selection (§III-B): each parent is the best of num_best members drawn from the
+        best num_candidates.
 
     Symmetric mode (|left| == right and no bad antennas): both end antennas are fixed at 0 phase and
     half the phases are mirrored. Otherwise the first working antenna is the 0-phase reference.
     """
     def __init__(self, num_antennas, antenna_spacing, freq, pb_ripple, sb_gain, passband, transition_width, angles,
-                 pop_size, element_factor=None, bad_antennas: list = None):
+                 pop_size, element_factor=None, bad_antennas: list = None, seed=None,
+                 max_iterations=20000, stall_iterations=1000, stall_tol=1e-4,
+                 num_best=5, num_candidates=10):
+        self._rng = np.random.default_rng(seed)   # the only source of randomness
+        bad_antennas = list(bad_antennas or [])
+        self._max_iterations = max_iterations
+        self._stall_iterations = stall_iterations
+        self._stall_tol = stall_tol
+        self._num_best = num_best
+        self._num_candidates = num_candidates
         self._population = pop_size
         self._num_antennas = num_antennas
 
-        self._symmetric = np.isclose(-passband[0], passband[1]) and (bad_antennas is None or len(bad_antennas) == 0)
+        self._symmetric = np.isclose(-passband[0], passband[1]) and len(bad_antennas) == 0
         self._sine_space = np.sin(np.deg2rad(angles))
         if self._symmetric:
             # Fix the end antennas to 0 phase, only use half the antennas
@@ -68,10 +92,11 @@ class GeneticSolver:
         sb_upper_bound = sb_gain
 
         self._antenna_positions = antenna_spacing * (np.arange(self._num_antennas) - (self._num_antennas - 1) / 2)
-        self._steering_matrix = np.exp(2j * np.pi * freq / c *
-                                       np.einsum('i,j->ji', self._antenna_positions, self._sine_space))
+        # (num_antennas, n_angles) exp(j·k·x·sin θ), built once for array_factor
+        self._steering_matrix = np.exp(1j * np.einsum('i,j->ij', self._antenna_positions,
+                                                      2 * np.pi * freq / c * self._sine_space))
 
-        self.element_factor = element_factor
+        self.element_factor = np.ones(angles.size) if element_factor is None else element_factor
         upper_bounds = np.ones(angles.size) * sb_upper_bound
         upper_bounds[np.argwhere(angles > passband[0] - transition_width)] = np.inf
         # upper_bounds[np.argwhere(angles > passband[0])] = pb_upper_bound
@@ -102,10 +127,10 @@ class GeneticSolver:
         self._cycle_idx = 0
 
         # These parameters define the adaptiveness of the algorithm
-        self._mutation_ranges = np.square(np.ones(10) * 1.5) / (1.5 ** 15)
+        self._mutation_ranges = 1.5 ** np.arange(1, 16) / 1.5 ** 15   # Eq. 9
         self._mutation_rates = np.linspace(0.02, 0.2, 10)
 
-        self._crossovers = np.linspace(0, min(4, self._num_weights), 17)
+        self._crossovers = np.linspace(0, min(4, self._num_weights - 1), 17)   # §III-C, at most one per cut point
 
         # Initial parameters, will get changed as the algorithm progresses
         self._mut_rate_idx = self._mutation_rates.size - 1
@@ -123,23 +148,25 @@ class GeneticSolver:
     def find_weights(self):
         """Run the GA and return the best complex weights, shape (num_antennas,).
 
-        Stops when the penalty reaches 0, or when it improves by less than 1e-4 (relative) over
-        1000 iterations. There is no iteration cap.
+        Stops at the first of: best penalty reaches 0; max_iterations iterations; or, checked every
+        stall_iterations iterations, the raw best penalty improved by no more than stall_tol
+        (relative) since stall_iterations iterations ago.
         """
         members = self.initialize_population()
         member_ff = self.calculate_far_field(members)
         member_penalties = self.penalty(member_ff)
+        order = np.argsort(member_penalties)   # sorted, so the top num_candidates are rows 0..num_candidates-1
+        members, member_ff, member_penalties = members[order], member_ff[order], member_penalties[order]
 
         # Initialize some important variables
-        weights = np.ones(self._num_antennas)   # Start it off at uniform, just in case num_iterations = 0
         found = False
         iteration = 0
         num_couples = 20
-        num_candidates = 10
         new_population = np.zeros((self._population + 2 * num_couples, self._num_weights))
         new_ff = np.zeros((self._population + 2 * num_couples, self._sine_space.size))
         new_penalties = np.zeros((self._population + 2 * num_couples))
         min_penalties = np.zeros(8)
+        block_start = np.min(member_penalties)
         while not found:
             new_population[:self._population, :] = members
             new_ff[:self._population, :] = member_ff
@@ -149,13 +176,9 @@ class GeneticSolver:
             mut_rate, mut_range, cross_rate = self.get_params(iteration)
 
             for k in range(num_couples):
-                # Get the parents (best 2) from a random sampling of the population
-                candidates = random.sample(range(self._population), num_candidates)
-                idx = np.argmin(member_penalties[candidates])
-                madre_idx = candidates[idx]
-                candidates.pop(idx)
-                idx = np.argmin(member_penalties[candidates])
-                padre_idx = candidates[idx]
+                # §III-B: each parent is the best of num_best drawn from the top num_candidates (rows sorted)
+                madre_idx = self._rng.choice(self._num_candidates, self._num_best, replace=False).min()
+                padre_idx = self._rng.choice(self._num_candidates, self._num_best, replace=False).min()
 
                 # Make 2 children from those parents
                 child1, child2 = self.make_children(members[madre_idx, :], members[padre_idx, :],
@@ -179,7 +202,8 @@ class GeneticSolver:
             min_penalties[iteration % 8] = member_penalties[0]
 
             if iteration % 8 == 7:
-                self.update_params(min_penalties)
+                self.update_params(min_penalties, block_start)
+                block_start = min_penalties[7]
                 self._cycle_idx += 1
                 if self._cycle_idx >= len(self._param_cycle):
                     self._cycle_idx = 0
@@ -189,72 +213,51 @@ class GeneticSolver:
             if member_penalties[0] == 0:
                 found = True
 
-            if iteration % 1000 == 0 and iteration != 0:
-                if (self._penalties[iteration - 1000] - self.best_penalty) / self.best_penalty < 1e-4:
-                    # Penalty has stagnated - found a local or global minima
+            if iteration + 1 >= self._max_iterations:
+                found = True
+
+            # Stall check on raw penalties (all_penalties is doubled in symmetric mode); old > 0 here.
+            if iteration % self._stall_iterations == 0 and iteration != 0:
+                old = self._penalties[iteration - self._stall_iterations]
+                if old - member_penalties[0] <= self._stall_tol * old:
                     found = True
 
-            weights = self.complexify_members(members[:1])[0]
             iteration += 1
             if found:
                 print("Iteration: {}\tPenalty: {}".format(iteration - 1, member_penalties[0]))
-                # plt.plot(self._sine_space, self._upper_bound, label='Upper')
-                # plt.plot(self._sine_space, self._lower_bound, label='Lower')
-                # plt.plot(self._sine_space, member_ff[0, :], label='Example')
-                # # plt.ylim([-6, 3])
-                # over_upper = np.argwhere(member_ff[0, :] > self._upper_bound)
-                # under_lower = np.argwhere(member_ff[0, :] < self._lower_bound)
-                # plt.plot(self._sine_space[over_upper], member_ff[0, over_upper], marker='+',
-                #          label='Over')
-                # plt.plot(self._sine_space[under_lower], member_ff[0, under_lower], marker='+',
-                #          label='Under')
-                # plt.legend()
-                # plt.show()
-        return weights
+        return self.complexify_members(members[:1])[0]
 
-    def update_params(self, penalties):
-        """After each 8-iteration block, step or reverse each GA parameter (paper §III-E, Table I).
+    def update_params(self, penalties, start_penalty):
+        """After each 8-iteration block, step or reverse each GA parameter (§III-E, Table I).
 
-        penalties : (8,) best penalty from each iteration of the block.
+        penalties : (8,) best raw penalty after each iteration of the block.
+        start_penalty : best raw penalty just before the block.
+        A parameter steps to its tested neighbour if the iterations that used the neighbour (choice 1)
+        improved the cost more, and by a positive amount; otherwise its direction reverses.
         """
-        # Figure out how to adapt the parameters
-        rate_idx = self._param_cycle[self._cycle_idx][0]
-        range_idx = self._param_cycle[self._cycle_idx][1]
-        cross_idx = self._param_cycle[self._cycle_idx][2]
+        log_cost = np.log10(np.concatenate(([start_penalty], penalties)) + 1e-12)
+        improvement = log_cost[:-1] - log_cost[1:]   # per iteration, in decades of cost
+        rate_col, range_col, cross_col = self._param_cycle[self._cycle_idx]
+        self._mut_rate_idx, self._mut_rate_dir = self._adapt(
+            improvement, rate_col, self._mut_rate_idx, self._mut_rate_dir, self._mutation_rates.size)
+        self._mut_range_idx, self._mut_range_dir = self._adapt(
+            improvement, range_col, self._mut_range_idx, self._mut_range_dir, self._mutation_ranges.size)
+        self._cross_idx, self._cross_dir = self._adapt(
+            improvement, cross_col, self._cross_idx, self._cross_dir, self._crossovers.size)
 
-        rate_0_penalty = np.min(penalties[np.argwhere(self._parameter_orders[:, rate_idx] == 0)])
-        rate_1_penalty = np.min(penalties[np.argwhere(self._parameter_orders[:, rate_idx] == 1)])
-        range_0_penalty = np.min(penalties[np.argwhere(self._parameter_orders[:, range_idx] == 0)])
-        range_1_penalty = np.min(penalties[np.argwhere(self._parameter_orders[:, range_idx] == 1)])
-        cross_0_penalty = np.min(penalties[np.argwhere(self._parameter_orders[:, cross_idx] == 0)])
-        cross_1_penalty = np.min(penalties[np.argwhere(self._parameter_orders[:, cross_idx] == 1)])
-
-        if rate_0_penalty < rate_1_penalty:
-            self._mut_rate_dir *= -1
+    def _adapt(self, improvement, column, idx, direction, size):
+        """Return the new (index, direction) of one parameter tested in Table I column `column`."""
+        choice = self._parameter_orders[:, column]
+        gain_1 = np.sum(improvement[choice == 1])
+        if gain_1 > np.sum(improvement[choice == 0]) and gain_1 > 0:
+            idx += direction
         else:
-            self._mut_rate_idx += self._mut_rate_dir
-        if self._mut_rate_idx == self._mutation_rates.size - 1:
-            self._mut_rate_dir = -1
-        elif self._mut_rate_idx == 0:
-            self._mut_rate_dir = 1
-
-        if range_0_penalty < range_1_penalty:
-            self._mut_range_dir *= -1
-        else:
-            self._mut_range_idx += self._mut_range_dir
-        if self._mut_range_idx == self._mutation_ranges.size - 1:
-            self._mut_range_dir = -1
-        elif self._mut_range_idx == 0:
-            self._mut_range_dir = 1
-
-        if cross_0_penalty < cross_1_penalty:
-            self._cross_dir *= -1
-        else:
-            self._cross_idx += self._cross_dir
-        if self._cross_idx == self._crossovers.size - 1:
-            self._cross_dir = -1
-        elif self._cross_idx == 0:
-            self._cross_dir = 1
+            direction *= -1
+        if idx == size - 1:
+            direction = -1
+        elif idx == 0:
+            direction = 1
+        return idx, direction
 
     def get_params(self, iteration):
         """Return (mutation rate, mutation range, number of crossovers) under test this iteration."""
@@ -272,21 +275,13 @@ class GeneticSolver:
     def make_children(self, parent1, parent2, num_crossovers, mutation_rate, mutation_range):
         """Return two children from crossover of parent1/parent2 followed by uniform mutation.
 
-        num_crossovers may be fractional (rounded up or down at random); mutation_rate is the
-        per-gene probability; mutation_range is the full width (radians) of the uniform step.
+        num_crossovers may be fractional (see round_crossovers); mutation_rate is the
+        per-gene probability; mutation_range r (fraction of 2π) gives a uniform step on ±r·π.
         """
-        # Determine the number of crossover events.
-        min_crossovers = np.floor(num_crossovers)
-        max_crossovers = np.ceil(num_crossovers)
-        prob = num_crossovers - min_crossovers
-        num = np.random.uniform(0, 1, 1)
-        if num < prob:
-            num_crosses = min_crossovers
-        else:
-            num_crosses = max_crossovers
+        num_crosses = self.round_crossovers(num_crossovers)
 
-        # Determine where the crossovers will occur
-        locations = sorted(random.sample(range(self._num_weights), int(num_crosses)))
+        # Cut points 1..num_weights-1: a cut at 0 just swaps the parents.
+        locations = sorted(self._rng.choice(np.arange(1, self._num_weights), num_crosses, replace=False))
 
         # Make the children
         child1 = copy.deepcopy(parent1)
@@ -301,15 +296,21 @@ class GeneticSolver:
 
         # Mutations
         for kid in [child1, child2]:
-            rand_samps = np.random.uniform(0, 1, kid.shape)
+            rand_samps = self._rng.random(kid.shape)
             sites = np.argwhere(rand_samps < mutation_rate)
-            kid[sites] = kid[sites] + np.random.uniform(-mutation_range/2, mutation_range/2, sites.shape)
+            kid[sites] = kid[sites] + self._rng.uniform(-mutation_range * np.pi, mutation_range * np.pi,
+                                                        sites.shape)   # Eq. 7: ±r·(2π)/2
 
         return child1, child2
 
+    def round_crossovers(self, num_crossovers):
+        """Round a fractional crossover count up with probability equal to its fractional part (§III-C)."""
+        low = np.floor(num_crossovers)
+        return int(low) + int(self._rng.random() < num_crossovers - low)
+
     def initialize_population(self):
         """Return (pop_size, num_weights) random phases in [0, 2*pi)."""
-        return np.random.uniform(0, 1, (self._population, self._num_weights)) * 2 * np.pi
+        return self._rng.uniform(0, 2 * np.pi, (self._population, self._num_weights))
 
     def complexify_members(self, members):
         """Map (n, num_weights) phases (rad) to (n, num_antennas) complex weights.
@@ -339,35 +340,19 @@ class GeneticSolver:
 
     def array_factor(self, weights):
         """Return the complex (linear) array factor, shape (n, n_angles), for (n, num_antennas) weights."""
-        k = 2 * np.pi * self._freq / c
-
-        spatial_grid = k * self._sine_space
-        exponents = np.einsum('i,j->ij', self._antenna_positions, spatial_grid)
-        v = np.exp(1j * exponents)
-
-        af = np.einsum('ij,jk->ik', weights, v) / len(self._antenna_positions)
-
-        return af
+        return np.einsum('ij,jk->ik', weights, self._steering_matrix) / len(self._antenna_positions)
 
     def penalty(self, ff_pattern):
         """Return (n,) penalties: sum of squared dB excursions above the upper / below the lower mask.
 
-        Side effect: if given a single pattern, it is plotted with plt.show() (debug leftover).
+        Deliberate deviation from Eq. 5-6: excursions are in dB (not linear magnitude) and the grid is
+        `angles`, even in degrees (not sin θ).
         """
         penalties = np.zeros(ff_pattern.shape[0])
         for i in range(ff_pattern.shape[0]):
 
             over_upper = np.argwhere(ff_pattern[i, :] > self._upper_bound)
             under_lower = np.argwhere(ff_pattern[i, :] < self._lower_bound)
-
-            if ff_pattern.shape[0] == 1:
-                plt.plot(self._sine_space, self._upper_bound, label='Upper')
-                plt.plot(self._sine_space, self._lower_bound, label='Lower')
-                plt.plot(self._sine_space, ff_pattern[i, :], label='Example')
-                plt.plot(self._sine_space[over_upper], ff_pattern[i, over_upper], marker='+', label='Over')
-                plt.plot(self._sine_space[under_lower], ff_pattern[i, under_lower], marker='+', label='Under')
-                plt.legend()
-                plt.show()
 
             over_penalty = np.sum(np.square(ff_pattern[i, over_upper] - self._upper_bound[over_upper]))
             under_penalty = np.sum(np.square(self._lower_bound[under_lower] - ff_pattern[i, under_lower]))
