@@ -20,7 +20,7 @@ The figure below outlines the criteria, namely **passband ripple**, **sidelobe l
 `batch_genetic_solver.py` will iterate through various sidelobe levels, passband ripples, and transition widths, generating the best possible far-field patterns for each combination. A `.png` plot is created for each combination, with the results from each trial run displayed.
 Note that it may not be possible to perfectly satisfy the criteria. The results are stored in a file `results.hdf5` in the specified directory. 
 
-The top-level groups for this file are the frequencies in kHz that have been optimized for (e.g., `12000`). Within each frequency group, nested sub-groups are organized by parameter combination (`rip{ripple}_sl{sidelobe}_tw{width}`), with the scalar input parameters (`fov_width`, `ripple`, `sidelobe`, and `transition_width`) stored as HDF5 attributes (`attrs`) on each sub-group. Inside each parameter combination sub-group, there are six datasets (each tagged with `description` and `units` attributes):
+The top-level groups for this file are the frequencies in kHz that have been optimized for (e.g., `12000`). Within each frequency group, nested sub-groups are organized by parameter combination (`rip{ripple}_sl{sidelobe}_tw{width}`), with the scalar input parameters (`fov_width`, `ripple`, `sidelobe`, and `transition_width`) stored as HDF5 attributes (`attrs`) on each sub-group. Inside each parameter combination sub-group, there are seven datasets (each tagged with `description` and `units` attributes):
 
 * **penalties**: The score that each solution received, with a lower score being better. Score is related to the area of the far-field pattern within the *forbidden* regions. The shape of this array is `[num_trials]`.
 * **phases_deg**: The relative phase of each antenna, in degrees. The shape of this array is `[num_trials, num_antennas]`.
@@ -28,6 +28,9 @@ The top-level groups for this file are the frequencies in kHz that have been opt
 * **complex_phases**: The relative weights (magnitude and phase) of each antenna, as complex numbers. The shape of this array is `[num_trials, num_antennas]`.
 * **array_factor**: The far-field directivity of the array, in dB. The shape of this array is `[num_trials, num_points]`, where `num_points` is the number of azimuthal points set by the `--resolution` parameter when the script was invoked.
 * **grid**: The azimuthal grid accompanying **array_factor**, in degrees, with shape `[num_points]`.
+* **trial_seeds**: The `GeneticSolver` seed of each trial, with shape `[num_trials]`. Passing one as `seed=` (with the same inputs) reproduces that trial.
+
+Runs are reproducible: pass `--seed INT` to `batch_genetic_solver.py`. Without it a random seed is drawn and printed. Either way it is stored as the `seed` attribute of each frequency group, and rerunning with that seed and the same arguments gives identical results.
 
 
 ![scoring criteria](example_plots/genetic_criteria.png)
