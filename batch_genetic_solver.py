@@ -13,8 +13,9 @@ Input  (from reading_xnec2c.py; cut used: colatitude row 70 = 20 deg elevation)
 Output (OUTDIR)
     results_<kHz>kHz[_vN].hdf5 (or results_<first>_<last>kHz...), layout /<kHz>/<rip_sl_tw>/:
         complex_phases, phases_deg, antenna_mags (n_trials, 16); penalties (n_trials,);
-        array_factor (n_trials, n_az) dB; grid (n_az,) deg; attrs ripple, sidelobe,
-        transition_width, fov_width, best_trial. Saved after each frequency.
+        array_factor (n_trials, n_az) dB; grid (n_az,) deg; trial_seeds (n_trials,); attrs ripple,
+        sidelobe, transition_width, fov_width, best_trial; frequency group attr seed (--seed).
+        Saved after each frequency.
     Genetic_Solutions_*.png per combination and a per-frequency summary.
 """
 import os
@@ -124,7 +125,7 @@ def _write_dataset(group, name, data, description, units):
     ds.attrs["units"] = units
 
 
-def save_results_to_hdf5(outfile: str, records: list, fov_width: float) -> None:
+def save_results_to_hdf5(outfile: str, records: list, fov_width: float, seed: int) -> None:
     """Append solver results to an HDF5 file (layout: /<freq kHz>/<combo>/<datasets>).
 
     Parameters
@@ -134,14 +135,17 @@ def save_results_to_hdf5(outfile: str, records: list, fov_width: float) -> None:
     records : list of dict
         One dict per parameter combination with keys: freq (Hz), ripple (dB), sidelobe (dB),
         width (deg), weights (n_trials, n_antennas) complex, penalties (n_trials,),
-        gains (n_trials, n_az) dB, grid (n_az,) deg.
+        gains (n_trials, n_az) dB, grid (n_az,) deg, trial_seeds (n_trials,) GeneticSolver seeds.
     fov_width : float
         FOV width in degrees, stored as an attribute on each combination group.
+    seed : int
+        Base seed of the run (--seed), stored as an attribute on each frequency group.
     """
     with h5py.File(outfile, "a") as f:
         for rec in records:
             freq_grp = f.require_group(f"{freq_to_khz(rec['freq']):05d}")
             freq_grp.attrs["freq_hz"] = rec["freq"]
+            freq_grp.attrs["seed"] = seed
 
             g = freq_grp.create_group(combo_group_name(rec["ripple"], rec["sidelobe"], rec["width"]))
             g.attrs["ripple"] = rec["ripple"]
@@ -166,6 +170,9 @@ def save_results_to_hdf5(outfile: str, records: list, fov_width: float) -> None:
                            "Far-field gain per trial: array factor x element factor.", "dB")
             _write_dataset(g, "grid", np.asarray(rec["grid"], dtype=np.float64),
                            "Azimuth grid for array_factor, CW from boresight.", "Degrees")
+            _write_dataset(g, "trial_seeds", np.asarray(rec["trial_seeds"], dtype=np.uint64),
+                           "GeneticSolver seed per trial; pass as seed= to reproduce that trial.",
+                           "Dimensionless")
 
 
 def inspect_h5(filepath):
@@ -276,6 +283,7 @@ def parser():
     parser.add_argument('--transition-width', type=comma_list, help='transition width values in Degrees, format as 3,4,5', default='5.0')
     parser.add_argument('--pop-size', type=int, help='population size for genetic algorithm', default=100)
     parser.add_argument('--num-trials', type=int, help='number of trials for genetic algorithm', default=10)
+    parser.add_argument('--seed', type=int, help='base seed for reproducible runs (default: random, printed)', default=None)
 
     # Add optional arguments for plotting
     parser.add_argument('-psr', '--plot-show-ripple', action="store_true", help='show ripple in gain plots')
@@ -402,8 +410,11 @@ def main():
     print("{}Freqs [Hz]: {}{}".format(GREEN,RESET,freqs))
     print("{}Population Size: {}{}".format(GREEN,RESET,population_size))
     print("{}Number of Trials: {}{}".format(GREEN,RESET,num_trials))
+    if args.seed is None:
+        args.seed = np.random.SeedSequence().entropy % 2 ** 63   # fits an HDF5 int64 attribute
+    print("{}Seed: {}{}".format(GREEN,RESET,args.seed))
 
-    for freq in freqs:
+    for fi, freq in enumerate(freqs):
         print("{}{}======== Current Frequency:{} {:.3f} MHz {}========{}".format("\n",RED, RESET,freq * 1e-6,RED,RESET))
         el_factor = np.load(args.antenna_pattern)
         # Combined files hold data_<kHz>kHz keys (also when only one frequency is requested); split files hold 'data'
@@ -418,17 +429,22 @@ def main():
         best_penalties = []
         records = []    # one entry per (ripple, sidelobe, width) combination, saved to HDF5
         perfect = False
-        for ripple in ripples:
+        for ri, ripple in enumerate(ripples):
             print("{}Current Ripple:{} {:.3f} dB".format(BLUE, RESET, ripple))
             if perfect:
                 break
-            for sidelobe in sidelobe_levels:
+            for si, sidelobe in enumerate(sidelobe_levels):
                 print("{}Current Side Lobe:{} {:.3f} dB".format(BLUE, RESET, sidelobe))
-                for width in transition_widths:
+                for wi, width in enumerate(transition_widths):
                     print("{}Current Transition Width:{} {:.3f} deg".format(BLUE, RESET, width))
                     weights = []
                     penalties = []
+                    trial_seeds = []
+                    # Per-trial seed from (seed, freq, combo, trial): results don't depend on which combos ran
+                    ci = (ri * len(sidelobe_levels) + si) * len(transition_widths) + wi
                     for trial in range(num_trials):
+                        trial_ss = np.random.SeedSequence([args.seed, fi, ci, trial])
+                        trial_seeds.append(int(trial_ss.generate_state(1, np.uint64)[0]))
                         gs = GeneticSolver(
                             num_antennas,
                             antenna_spacing,
@@ -440,7 +456,8 @@ def main():
                             azimuths,
                             population_size,
                             element_factor=interp_data,
-                            bad_antennas=bad_antennas
+                            bad_antennas=bad_antennas,
+                            seed=trial_seeds[-1]
                         )
                         add_configuration(gs.weights, 'Trial {}'.format(trial))
                         penalties.append(gs.best_penalty)
@@ -449,13 +466,14 @@ def main():
 
                     weights = np.array(weights)
 
-                    # ensure that all weights start out increasing with antenna index, avoids mirrored solutions
-                    # looking different.
-                    for i in range(weights.shape[0]):
-                        mags = np.abs(weights[i])
-                        non_zero_weights = weights[i, mags > 0.0]
-                        if np.angle(non_zero_weights[1]) < 0.0:
-                            weights[i] = weights[i].conj()
+                    # Make phases start increasing with antenna index so mirrored solutions look alike.
+                    # Conjugating mirrors the pattern (u -> -u), so only do it when the mask is symmetric.
+                    if symmetric:
+                        for i in range(weights.shape[0]):
+                            mags = np.abs(weights[i])
+                            non_zero_weights = weights[i, mags > 0.0]
+                            if np.angle(non_zero_weights[1]) < 0.0:
+                                weights[i] = weights[i].conj()
                     penalties = np.array(penalties)
 
                     best_penalty_idx = np.argmin(penalties)
@@ -478,6 +496,7 @@ def main():
                         "penalties": penalties,
                         "gains": np.array(gains),
                         "grid": azimuths,
+                        "trial_seeds": trial_seeds,
                     })
 
                     # Plot the results for this configuration
@@ -525,7 +544,7 @@ def main():
         # ------------------------------------------------------------
         # Save this frequency's results (per-frequency saves keep finished work if a long run dies)
         # ------------------------------------------------------------
-        save_results_to_hdf5(outfile, records, right_bound - left_bound)
+        save_results_to_hdf5(outfile, records, right_bound - left_bound, args.seed)
         print(f"{GREEN}Saved {len(records)} combination(s) for {freq_to_khz(freq):05d} kHz to:{RESET} {outfile}")
 
     # If the user requested to inspect the HDF5 file, print its contents
