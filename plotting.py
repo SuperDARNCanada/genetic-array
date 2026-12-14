@@ -98,6 +98,9 @@ def plot_trials(weights,
                 show_phase_wrapping=False,
                 show_polar=False,
                 vlines=None,
+                reference_weights=None,
+                reference_gain=None,
+                reference_label='Kinsey (1997)',
                 legend_labels=None
     ):
     """Plot the gain pattern in the horizontal plane and phases of each antenna.
@@ -137,14 +140,20 @@ def plot_trials(weights,
     # Set the y-axis limits for the gain plot
     pad = 2  # Extra breathing room (in dB) before rounding
     # Round min down and max up to the nearest multiple of 5
+    # y_floor = np.floor((np.min(gains) - pad) / 5) * 5
+    # y_roof = np.ceil((np.max(gains) + pad) / 5) * 5
     y_floor = np.floor((np.min(gains) - pad) / 5) * 5
-    y_roof = np.ceil((np.max(gains) + pad) / 5) * 5
-
+    peak = np.max(gains) if reference_gain is None else max(np.max(gains), np.max(reference_gain))
+    y_roof = np.ceil((peak + pad) / 5) * 5
 
     # Initialize the gain plot
     for i in range(len(gains)):
         ax1.plot(angles, gains[i])
         ax1.set_ylim(y_floor, y_roof)
+
+    if reference_gain is not None:
+        ax1.plot(angles, reference_gain, color='k', linestyle=':', linewidth=1.5,
+                label=reference_label)
 
     # Create vertical lines at the FOV boundaries
     if vlines is not None:
@@ -184,9 +193,14 @@ def plot_trials(weights,
 
 
     # Create a legend for the shaded regions if any of them are shown
-    if (show_ripple or show_side_lobes or show_transition_width) and np.min(angles) == 0:
+    # if (show_ripple or show_side_lobes or show_transition_width) and np.min(angles) == 0:
+    #     ax1.legend(loc='lower left')
+    # elif (show_ripple or show_side_lobes or show_transition_width):
+    #     ax1.legend(loc='lower center')
+    show_legend = show_ripple or show_side_lobes or show_transition_width or reference_gain is not None
+    if show_legend and np.min(angles) == 0:
         ax1.legend(loc='lower left')
-    elif (show_ripple or show_side_lobes or show_transition_width):
+    elif show_legend:
         ax1.legend(loc='lower center')
 
     # Add grid lines and labels to the plots
@@ -206,6 +220,15 @@ def plot_trials(weights,
         line, = ax2.plot(plot_arr, marker='o', linestyle='-')
         ax2.scatter(mask, np.zeros(mask.shape), marker='o', fc='white', ec=line.get_color())
         ax2.set_xlim(-0.5, weights.shape[1]-0.5)
+
+    if reference_weights is not None:
+        if show_phase_wrapping:
+            ref_phase = np.mod(np.angle(reference_weights), 2 * np.pi)
+        else:
+            ref_phase = np.unwrap(np.angle(reference_weights))
+        ref_phase = np.ma.masked_where(np.abs(reference_weights) < 0.01, ref_phase)
+        ax2.plot(ref_phase, color='k', linestyle=':', marker='x', label=reference_label)
+        ax2.legend(loc='best')
 
     major = Multiple(denominator=1)
     minor = Multiple(denominator=4)
@@ -236,9 +259,13 @@ def plot_trials(weights,
         angles_rad = np.deg2rad(angles)
 
         # Determine radial limits
+        # pad = 2
+        # y_floor = np.floor((np.min(gains) - pad) / 5) * 5
+        # y_roof = np.ceil((np.max(gains) + pad) / 5) * 5
         pad = 2
         y_floor = np.floor((np.min(gains) - pad) / 5) * 5
-        y_roof = np.ceil((np.max(gains) + pad) / 5) * 5
+        peak = np.max(gains) if reference_gain is None else max(np.max(gains), np.max(reference_gain))
+        y_roof = np.ceil((peak + pad) / 5) * 5
 
         radial_offset = 0 # Can Adjust if wanting different coords
 
@@ -267,6 +294,30 @@ def plot_trials(weights,
                 gains[i] + radial_offset,
                 color=ax_polar.lines[-1].get_color()
             )
+
+                # Kinsey (or other) reference pattern
+        if reference_gain is not None:
+            # Polar axes draw values below the inner radius through the centre,
+            # so clip Kinsey's deep nulls to the floor
+            ref_r = np.clip(reference_gain, y_floor, None) + radial_offset
+            (ref_line,) = ax_polar.plot(
+                angles_rad + np.pi/2,
+                ref_r,
+                color='k',
+                linestyle=':',
+                linewidth=1.5,
+                label=reference_label
+            )
+            # Only a half-plane (0..90 deg) needs mirroring; a full -90..90 grid already covers both sides
+            if np.min(angles) == 0:
+                ax_polar.plot(
+                    mirrored_angles + np.pi/2,
+                    ref_r,
+                    color='k',
+                    linestyle=':',
+                    linewidth=1.5
+                )
+            gain_handles.append(ref_line)
 
         # Configure polar orientation
         ax_polar.set_theta_zero_location('E')

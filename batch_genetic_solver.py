@@ -291,6 +291,7 @@ def parser():
     parser.add_argument('-pst', '--plot-show-transition-width', action="store_true", help='show transition width in gain plots')
     parser.add_argument('-psw', '--plot-show-phase-wrapping', action="store_true", help='show phase wrapping in phase plots')
     parser.add_argument('-psp', '--plot-show-polar', action="store_true", help='show a polar plot of gain and angle')
+    parser.add_argument('-pk', '--plot-kinsey', action="store_true", help='overlay Kinsey (1997) analytic beam-spoiling weights for comparison')
 
     # Add optional argument for printing output file to terminal (hdf5/h5py file)
     parser.add_argument('-i', '--inspect-h5', action="store_true", help='print the entire contents of the output hdf5 file to terminal')
@@ -425,6 +426,21 @@ def main():
                                 el_factor[key][70])  # 70 is the colatitude, in degrees
         interp_data -= interp_data.max()
         interp_data = np.power(10, interp_data / 20)
+
+        # kinsey method overlay, only calculate once per frequency
+        kinsey_w = kinsey_gain = None
+        if args.plot_kinsey:
+            taper = np.ones(num_antennas)
+            taper[bad_antennas] = 0.0          # dead antennas carry no power
+            # conj(): kinsey_weights uses the opposite phase sign to array_factor(), so the raw
+            # weights put the beam on the mirror-image FOV. conj() also matches the GA's
+            # "phase increases with antenna index" orientation.
+            kinsey_w = np.conj(array_factor.kinsey_weights(taper, freq, passband, antenna_spacing))
+            # Use the first working antenna as the 0-phase reference, as the GA does
+            kinsey_w *= np.exp(-1j * np.angle(kinsey_w[np.flatnonzero(taper)[0]]))
+            kinsey_gain = array_factor.array_factor(kinsey_w[np.newaxis, :], antenna_positions, freq,
+                                                    els, azimuths, el_factor=interp_data)[0, 0, :]
+
         best_weights = []
         best_penalties = []
         records = []    # one entry per (ripple, sidelobe, width) combination, saved to HDF5
@@ -511,7 +527,10 @@ def main():
                                 show_transition_width=args.plot_show_transition_width,
                                 show_phase_wrapping=args.plot_show_phase_wrapping,
                                 show_polar=args.plot_show_polar,
-                                vlines=vlines)
+                                vlines=vlines,
+                                reference_weights=kinsey_w,
+                                reference_gain=kinsey_gain,
+                                )
 
         best_weights = np.array(best_weights)
         best_penalties = np.array(best_penalties)
@@ -540,6 +559,8 @@ def main():
                                         show_phase_wrapping=args.plot_show_phase_wrapping,
                                         show_polar=args.plot_show_polar,
                                         vlines=vlines,
+                                        reference_weights=kinsey_w,
+                                        reference_gain=kinsey_gain,
                                         legend_labels=[f"{r['ripple']:.1f}, {r['sidelobe']:.1f}, {r['width']:.1f}"
                                                        for r in records])
 
