@@ -430,13 +430,13 @@ def main():
         records = []    # one entry per (ripple, sidelobe, width) combination, saved to HDF5
         perfect = False
         for ri, ripple in enumerate(ripples):
-            print("{}Current Ripple:{} {:.3f} dB".format(BLUE, RESET, ripple))
+            print("{}Current Ripple:{} {:.3f} dB out of {}".format(BLUE, RESET, ripple, ripples))
             if perfect:
                 break
             for si, sidelobe in enumerate(sidelobe_levels):
-                print("{}Current Side Lobe:{} {:.3f} dB".format(BLUE, RESET, sidelobe))
+                print("{}Current Side Lobe:{} {:.3f} dB out of {}".format(BLUE, RESET, sidelobe, sidelobe_levels))
                 for wi, width in enumerate(transition_widths):
-                    print("{}Current Transition Width:{} {:.3f} deg".format(BLUE, RESET, width))
+                    print("{}Current Transition Width:{} {:.3f} deg out of {}".format(BLUE, RESET, width, transition_widths))
                     weights = []
                     penalties = []
                     trial_seeds = []
@@ -539,7 +539,9 @@ def main():
                                         show_transition_width=args.plot_show_transition_width,
                                         show_phase_wrapping=args.plot_show_phase_wrapping,
                                         show_polar=args.plot_show_polar,
-                                        vlines=vlines)
+                                        vlines=vlines,
+                                        legend_labels=[f"{r['ripple']:.1f}, {r['sidelobe']:.1f}, {r['width']:.1f}"
+                                                       for r in records])
 
         # ------------------------------------------------------------
         # Save this frequency's results (per-frequency saves keep finished work if a long run dies)

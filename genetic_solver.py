@@ -59,7 +59,7 @@ class GeneticSolver:
     """
     def __init__(self, num_antennas, antenna_spacing, freq, pb_ripple, sb_gain, passband, transition_width, angles,
                  pop_size, element_factor=None, bad_antennas: list = None, seed=None,
-                 max_iterations=20000, stall_iterations=1000, stall_tol=1e-4,
+                 max_iterations=10000, stall_iterations=1000, stall_tol=1e-4,
                  num_best=5, num_candidates=10):
         self._rng = np.random.default_rng(seed)   # the only source of randomness
         bad_antennas = list(bad_antennas or [])

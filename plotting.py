@@ -97,7 +97,8 @@ def plot_trials(weights,
                 show_transition_width=False,
                 show_phase_wrapping=False,
                 show_polar=False,
-                vlines=None
+                vlines=None,
+                legend_labels=None
     ):
     """Plot the gain pattern in the horizontal plane and phases of each antenna.
 
@@ -127,6 +128,8 @@ def plot_trials(weights,
         If True, show the transition width in the gain pattern.
     show_phase_wrapping: bool
         If True, show the phase wrapped in the phase plot.
+    legend_labels: list of str, optional
+        One polar-legend label per gain pattern. If None, patterns are labelled "Batch Attempt N".
     """
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8))
     fig.suptitle(title)
@@ -245,12 +248,11 @@ def plot_trials(weights,
         gain_handles = [] # list for handling gain legend entrees
 
         # Plot each gain pattern
-        keywords = ["Ripple", "Sidelobe", "Transition Width"]
         for i in range(len(gains)):
-            if any(word in title for word in keywords):
+            if legend_labels is None:
                 leg_label = f"Batch Attempt {i + 1}"
             else:
-                leg_label = f"Best Iteration: {ripple}, {sidelobe}, {transition_width}"
+                leg_label = f"Best Iteration: {legend_labels[i]}"
             # Original right-half pattern
             (gain_line,) = ax_polar.plot(
                 angles_rad + np.pi/2,
@@ -399,11 +401,11 @@ def plot_trials(weights,
 
         # First legend: Array Gain lines (top right)
         if gain_handles:
-            num_cols = int(np.ceil(len(gain_handles) / 3))
-            if any(word in title for word in keywords):
-                leg_title = f"Gain Patterns"
+            num_cols = int(np.ceil(len(gain_handles) / 5))  # up to 5 rows
+            if legend_labels is None:
+                leg_title = "Gain Patterns"
             else:
-                leg_title = f"Gain Patterns [Ripple, Sidelobe, Transition Width]"
+                leg_title = "Gain Patterns [Ripple, Sidelobe, Transition Width]"
             gain_legend = ax_polar.legend(
                 handles=gain_handles,
                 loc="upper center",
