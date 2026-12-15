@@ -20,14 +20,20 @@ Inputs
     --weights    batch_genetic_solver HDF5. FREQ_KHZ selects its frequency groups (default: all).
                  Per frequency, --combo / --weights-index pick the weights (default: lowest penalty)
 Outputs (OUTDIR), per frequency:
-    El_Directivities_<kHz>kHz_<direction>deg_<window>.png   patterns at the sweep direction nearest --plot-direction
+    El_Directivities_<kHz>kHz_<direction>deg_<window>.png   Tx, windowed Rx and the three products at the
+                 sweep direction nearest the centre of beam --plot-direction
+    El_Directivities_<kHz>kHz_<direction>deg_<window>_TX_RX_only.png   same direction: genetic and Kinsey wide beams,
+                 alone and each times the receive beam
+    El_Directivities_<kHz>kHz_<window>_RX_allbeams.png   D_t x D_r for every beam, steered to its nominal centre
     Adjusted_Beam_Directions_<kHz>kHz_<window>.png              nominal vs median direction
     stdout   corrected XCF and ACF steering angles per beam
+Receive window (--window): chebyshev<SLL> (Dolph-Chebyshev, SLL dB, e.g. chebyshev30), hamming40, none
 """
 # TODO: update above header with SDC default values
 
 import argparse
 import os
+import warnings
 
 import h5py
 import json
@@ -56,19 +62,40 @@ HAMMING_40 = np.array([0.08081232549588463, 0.12098514265395757, 0.2345577747518
                        1.0, 0.9214100134552521, 0.7778186328978896, 0.594054435182454,
                        0.4018918165398586, 0.23455777475180511, 0.12098514265395757, 0.08081232549588463])
  
-# Dolph-Chebyshev window designed for ~30 dB sidelobe level (SLL).
-# Gives a narrower main lobe than Hamming for the same SLL.
-CHEBYSHEV_30 = np.array([0.2910, 0.3173, 0.4557, 0.6018, 0.7424, 0.8637, 0.9528, 1.0000,
-                         1.0000, 0.9528, 0.8637, 0.7424, 0.6018, 0.4557, 0.3173, 0.2910])
- 
-# Map CLI name → weight array; 'none' = rectangular (uniform) aperture.
-WINDOWS = {'chebyshev30': CHEBYSHEV_30, 'hamming40': HAMMING_40, 'none': np.ones(NUM_ANTENNAS)}
+# Dolph-Chebyshev windows (chebyshev<SLL>) are built on demand by receive_window().
  
 # Colour cycle for the three plotted beam products:
 #   index 0 → Main (auto-correlation, ACF)
 #   index 1 → Interferometer (auto-correlation)
 #   index 2 → Main-Intf (cross-correlation, XCF)
 PLOT_COLORS = ['tab:blue', 'tab:orange', 'tab:green']
+
+
+def window_name(name):
+    """argparse type for --window: 'chebyshev<SLL>' (SLL dB > 0), 'hamming40' or 'none'; returns name unchanged."""
+    if name in ('hamming40', 'none'):
+        return name
+    if name.startswith('chebyshev'):
+        try:
+            sll = float(name[len('chebyshev'):])
+        except ValueError:
+            sll = None
+        if sll is not None and np.isfinite(sll) and sll > 0:
+            return name
+    raise argparse.ArgumentTypeError(
+        f"invalid window '{name}': use chebyshev<SLL> with SLL > 0 dB (e.g. chebyshev30), hamming40 or none")
+
+
+def receive_window(name):
+    """Amplitude taper (NUM_ANTENNAS,) for a --window name accepted by window_name()."""
+    if name == 'hamming40':
+        return HAMMING_40
+    if name == 'none':
+        return np.ones(NUM_ANTENNAS)  # rectangular (uniform) aperture
+    with warnings.catch_warnings():
+        # chebwin warns for at < 45 dB about spectral-analysis noise bandwidth; irrelevant to array tapers.
+        warnings.filterwarnings('ignore', message='This window is not suitable', category=UserWarning)
+        return scipy.signal.windows.chebwin(NUM_ANTENNAS, at=float(name[len('chebyshev'):]))
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +263,60 @@ def calculate_directivities(weights, freq, antenna_spacing, angular_res, normali
     return directivities, azimuths, els
 
 
+def plot_wide_beam_comparison(args, freq, freq_khz, direction, az_grid, tx_dir, kinsey_dir, rx_dir):
+    """Save El_Directivities_*_TX_RX_only.png: genetic and Kinsey wide beams, alone and times the receive beam."""
+    # Angle-domain product = array factor of np.convolve(rx_weights, tx_weights), i.e. "convolution with the window".
+    tx_product = np.abs(rx_dir * np.abs(tx_dir)) ** 2
+    kinsey_product = np.abs(rx_dir * np.abs(kinsey_dir)) ** 2
+
+    fig, ax = plt.subplots(1, 1, figsize=(6, 4))
+    ax.yaxis.grid(visible=True)
+    fig.tight_layout()
+    ax.plot(az_grid, 20 * np.log10(np.abs(tx_dir)), c='tab:purple', label='$D_t$ (genetic)')
+    ax.plot(az_grid, 10 * np.log10(tx_product), '--', c='tab:purple', label=r'$D_t \times D_r$')
+    ax.plot(az_grid, 20 * np.log10(np.abs(kinsey_dir)), c='tab:green', label='$D_k$ (Kinsey)')
+    ax.plot(az_grid, 10 * np.log10(kinsey_product), '--', c='tab:green', label=r'$D_k \times D_r$')
+    ax.axvline(direction, c='black')
+    ax.axvline(args.dir_min, c='black', linestyle='--')  # FOV bounds
+    ax.axvline(args.dir_max, c='black', linestyle='--')
+    ax.set_xlim(-90, 90)
+    ax.set_ylim(-40)
+    ax.set_xlabel('Azimuth [degrees]')
+    ax.set_title(f'{freq * 1e-6:.3f} MHz, steered to {direction:.2f} deg')
+    ax.set_ylabel('Relative Power [dB]')
+    ax.legend(loc='upper right')
+    filename = os.path.join(args.outdir, f'El_Directivities_{freq_khz:05d}kHz_'
+                                         f'{direction:.2f}deg_{args.window}_TX_RX_only.png')
+    plt.savefig(filename, dpi=300, bbox_inches='tight')
+    print(f'Saved {filename}')
+    plt.close()
+
+
+def plot_all_beams(args, freq, freq_khz, az_grid, tx_dir, beam_dirs, beam_products):
+    """Save El_Directivities_*_RX_allbeams.png: D_t and D_t x D_r for every beam (one colour per beam index)."""
+    fig, ax = plt.subplots(1, 1, figsize=(6, 4))
+    ax.yaxis.grid(visible=True)
+    fig.tight_layout()
+    ax.plot(az_grid, 20 * np.log10(np.abs(tx_dir)), c='tab:purple', label='$D_t$') # uncomment to plot transmit also
+    colors = plt.cm.viridis(np.linspace(0, 1, len(beam_products)))
+    for i, (direction, product) in enumerate(zip(beam_dirs, beam_products)):
+        ax.plot(az_grid, 10 * np.log10(np.abs(product)), '--', c=colors[i],
+                label=r'$D_t \times D_r$ (beams 0-' + f'{len(beam_products) - 1})' if i == 0 else None)
+        ax.axvline(direction, c=colors[i], linewidth=0.5)
+    ax.axvline(args.dir_min, c='black', linestyle='--')  # FOV bounds
+    ax.axvline(args.dir_max, c='black', linestyle='--')
+    ax.set_xlim(-50, 50)
+    ax.set_ylim(-40, 5)
+    ax.set_xlabel('Azimuth [degrees]')
+    ax.set_title(f'{freq * 1e-6:.3f} MHz, all {len(beam_products)} beams')
+    ax.set_ylabel('Relative Power [dB]')
+    ax.legend(loc='upper right')
+    filename = os.path.join(args.outdir, f'El_Directivities_{freq_khz:05d}kHz_{args.window}_RX_allbeams.png')
+    plt.savefig(filename, dpi=300, bbox_inches='tight')
+    print(f'Saved {filename}')
+    plt.close()
+
+
 # ---------------------------------------------------------------------------
 # CLI argument parsing
 # ---------------------------------------------------------------------------
@@ -310,10 +391,10 @@ def parse_args():
                         '\'el\' array is selected.')
  
     # --- Receive window ---
-    p.add_argument('--window', choices=sorted(WINDOWS), default='chebyshev30',
-                   help='amplitude taper for the main receive array '
-                        '(chebyshev30 = 30 dB SLL, hamming40 = 40 dB SLL, none = uniform; '
-                        'default: %(default)s)')
+    p.add_argument('--window', type=window_name, default='chebyshev30',
+                   help='amplitude taper for the main receive array: chebyshev<SLL> = Dolph-Chebyshev '
+                        'with SLL dB sidelobes (SLL > 0, e.g. chebyshev25, chebyshev40), '
+                        'hamming40 = 40 dB SLL, none = uniform (default: %(default)s)')
  
     # --- Beam steering sweep ---
     p.add_argument('--dir-min', type=float, default=-25.92,
@@ -326,14 +407,13 @@ def parse_args():
     # --- Output beam table ---
     p.add_argument('--num-beams', type=int, default=16,
                    help='number of operational beam indices to compute corrections for '
-                        '(default: %(default)s, centred on boresight with --beam-sep between them)')
-    p.add_argument('--beam-sep', type=float, default=3.24,
-                   help='nominal angular separation between adjacent beams, degrees (default: %(default)s°)')
+                        '(default: %(default)s); they split the --dir-min..--dir-max FOV evenly, '
+                        'so beam separation = (dir-max - dir-min) / num-beams')
  
     # --- Diagnostic plot ---
-    p.add_argument('--plot-direction', type=float, default=-3.24,
-                   help='one steering angle (degrees) at which to save the detailed pattern plot '
-                        'showing all beam products (default: %(default)s°)')
+    p.add_argument('--plot-direction', type=int, default=7,
+                   help='beam index (0 = leftmost, num-beams - 1 = rightmost) whose centre gets the '
+                        'detailed pattern plot showing all beam products (default: %(default)s)')
  
     args = p.parse_args()
  
@@ -341,6 +421,9 @@ def parse_args():
     assert 0.001 <= args.resolution < 2.0, '--resolution must be in [0.001, 2.0)'
     assert 2.0 < args.spacing < 20.0,      '--spacing must be in (2, 20) metres'
     assert args.dir_min < args.dir_max and args.dir_step > 0, '--dir-* values are inconsistent'
+    assert args.num_beams > 0, '--num-beams must be positive'
+    if not 0 <= args.plot_direction < args.num_beams:
+        p.error(f'--plot-direction must be a beam index in [0, {args.num_beams - 1}]')
  
     # With --weights, freq_khz (if given) selects groups from the file, else every group is used.
     # Without --weights, freq_khz is required (cached_weights() is keyed by integer kHz).
@@ -425,13 +508,21 @@ def process_frequency(args, freq_khz):
     freq = freq_khz * 1000.0      # convert kHz → Hz for array_factor calculations
     spacing = args.spacing
     angular_res = args.resolution
-    window = WINDOWS[args.window]  # amplitude taper array, shape (NUM_ANTENNAS,)
+    window = receive_window(args.window)  # amplitude taper array, shape (NUM_ANTENNAS,)
  
     # Sweep of nominal steering directions to evaluate.  The small +dir_step/2
     # offset prevents arange from dropping dir_max due to floating-point rounding.
     directions = np.arange(args.dir_min, args.dir_max + args.dir_step / 2, args.dir_step)
-    # Sweep direction closest to --plot-direction (gets the detailed pattern plot).
-    plot_idx = int(np.argmin(np.abs(directions - args.plot_direction)))
+    # Nominal beam centres: the FOV [dir_min, dir_max] split into num_beams equal slices, one beam per slice.
+    # e.g. defaults (±25.92°, 16 beams) → 3.24° sep, centres at -24.30, -21.06, …, +24.30°
+    beam_sep = (args.dir_max - args.dir_min) / args.num_beams
+    nominal_directions = args.dir_min + (np.arange(args.num_beams) + 0.5) * beam_sep
+ 
+    # Sweep direction closest to the centre of beam --plot-direction (gets the detailed pattern plot).
+    plot_idx = int(np.argmin(np.abs(directions - nominal_directions[args.plot_direction])))
+    # Sweep directions closest to every beam centre (for the _RX_allbeams plot).
+    beam_dirs = directions[[int(np.argmin(np.abs(directions - d))) for d in nominal_directions]]
+    beam_products = []
  
     # Common azimuth grid for all pattern evaluations and plots.
     az_grid = np.arange(-90, 90, angular_res)  # shape: (num_az,)
@@ -472,6 +563,12 @@ def process_frequency(args, freq_khz):
     # This makes the combined beam relative rather than absolute, which is
     # what matters for finding the median pointing direction.
     interp_data -= interp_data.max()
+ 
+    # Kinsey wide beam for comparison: uniform taper (phase-only like the genetic weights), passband = sweep range.
+    kinsey_weights = af.kinsey_weights(np.ones(NUM_ANTENNAS), freq, (args.dir_min, args.dir_max), args.spacing)
+    kinsey_dir = np.power(10, calculate_directivities([kinsey_weights], freq, spacing, angular_res,
+                                                      normalize=True)[0][0] / 20) * np.power(10, interp_data / 20)
+    kinsey_dir /= np.max(np.abs(kinsey_dir))
  
     # -----------------------------------------------------------------
     # Sweep over steering directions and find the true median direction
@@ -524,18 +621,18 @@ def process_frequency(args, freq_khz):
         # The transmit beam acts as an amplitude envelope on the receive patterns.
         multiplied = [dirs[i] * np.abs(dirs[0]) for i in range(1, len(dirs))]
  
-        # Power patterns (intensity, not amplitude):
-        #   convolved[0] = |Main_rx × Main_tx|²        → ACF power pattern
-        #   convolved[1] = |Intf    × Main_tx|²        → Intf auto-power
-        #   convolved[2] = (Main_rx × Main_tx) × conj(Intf × Main_tx)  → XCF cross-power
+        # Pointwise products of the two-way patterns (power, not amplitude):
+        #   products[0] = |Main_rx × Main_tx|²        → ACF power pattern
+        #   products[1] = |Intf    × Main_tx|²        → Intf auto-power
+        #   products[2] = (Main_rx × Main_tx) × conj(Intf × Main_tx)  → XCF cross-power
         # The XCF is complex; its magnitude gives the cross-beam power shape.
-        convolved = [multiplied[0] * np.conj(multiplied[0]),
+        products = [multiplied[0] * np.conj(multiplied[0]),
                      multiplied[1] * np.conj(multiplied[1]),
                      multiplied[0] * np.conj(multiplied[1])]
  
         # --- Find the median azimuth of the main lobe for each beam product ---
         medians = []
-        for c in convolved:
+        for c in products:
             # scipy.signal.find_peaks works on the dB power pattern to locate lobes.
             # height=-50 dB ignores very weak sidelobes.
             # prominence threshold of 5 dB ensures we find distinct lobes, not ripple.
@@ -616,16 +713,19 @@ def process_frequency(args, freq_khz):
         # Store [acf_median, intf_median, xcf_median] for this steering direction.
         pointing_diffs.append(medians)
  
+        if np.any(direction == beam_dirs):
+            beam_products.append(products[0])  # |D_r x |D_t||^2 at this beam centre
+ 
         # -----------------------------------------------------------------
         # Diagnostic pattern plot at the requested steering direction
         # -----------------------------------------------------------------
-        # Save a detailed plot only for the sweep direction nearest --plot-direction.
+        # Save a detailed plot only for the sweep direction nearest beam --plot-direction's centre.
         if direction == directions[plot_idx]:
             fig, ax = plt.subplots(1, 1, figsize=(6, 4))
             ax.yaxis.grid(visible=True)
             fig.tight_layout()
  
-            labels = ['Main', 'Intf', 'Main-Intf']
+            labels = ['Main×Tx (ACF)', 'Intf×Tx', 'Main-Intf×Tx (XCF)']
  
             # Plot the transmit (widebeam) pattern separately for reference.
             # 20*log10 of the linear voltage pattern → dB.
@@ -634,15 +734,22 @@ def process_frequency(args, freq_khz):
                                     az_grid, ['$D_t$'], ['tab:purple'],
                                     bounds=False)
  
+            # Windowed receive beam on its own (dashed), to show the slice it takes of D_t.
+            rx_label = (f'$D_r$ (Chebyshev {float(args.window[len("chebyshev"):]):g} dB)'
+                        if args.window.startswith('chebyshev') else '$D_r$')
+            ax.plot(az_grid, 20 * np.log10(np.abs(dirs[1])), '--', c='tab:red', label=rx_label)
+ 
             # Plot the three receive/combined power patterns.
             # 10*log10 of the power patterns (already |·|²) → dB power.
             af.plot_horizontal_gain(fig, ax,
-                                    10 * np.log10(np.abs(convolved)),
+                                    10 * np.log10(np.abs(products)),
                                     az_grid, labels, PLOT_COLORS,
                                     bounds=False)
  
             # Vertical line at the nominal (commanded) steering direction.
             ax.axvline(direction, c='black')
+            ax.axvline(args.dir_min, c='black', linestyle='--')  # FOV bounds
+            ax.axvline(args.dir_max, c='black', linestyle='--')
             ax.set_ylim(-40)   # clip the y-axis at -40 dB to hide deep nulls
             ax.set_title(f'{freq * 1e-6:.3f} MHz, steered to {direction:.2f} deg')
             ax.set_ylabel('Relative Power [dB]')
@@ -652,6 +759,9 @@ def process_frequency(args, freq_khz):
             plt.savefig(filename, dpi=300, bbox_inches='tight')
             print(f'Saved {filename}')
             plt.close()
+            plot_wide_beam_comparison(args, freq, freq_khz, direction, az_grid, dirs[0], kinsey_dir, dirs[1])
+ 
+    plot_all_beams(args, freq, freq_khz, az_grid, dirs[0], beam_dirs, beam_products)
  
     # -----------------------------------------------------------------
     # Correction lookup plot: nominal vs. true median direction
@@ -679,10 +789,6 @@ def process_frequency(args, freq_khz):
     # -----------------------------------------------------------------
     # Print corrected steering angles for the operational beam table
     # -----------------------------------------------------------------
-    # Nominal beam centres: evenly spaced around boresight (0°) with beam_sep between them.
-    # e.g. 24 beams, 3.24° sep → centres at -37.26, -33.48, …, 0, …, +37.26°
-    nominal_directions = (np.arange(args.num_beams) - (args.num_beams - 1) / 2) * args.beam_sep
- 
     pointing_diffs = np.array(pointing_diffs)  # shape: (num_directions, 3)
  
     # XCF correction: use the XCF column (index -1 = last) to find the steering

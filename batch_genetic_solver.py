@@ -448,7 +448,8 @@ def main():
         for ri, ripple in enumerate(ripples):
             print("{}Current Ripple:{} {:.3f} dB out of {}".format(BLUE, RESET, ripple, ripples))
             if perfect:
-                break
+                print("Reached perfection! Penalty = 0, but by god we persevere in persute of improvement")
+                #break
             for si, sidelobe in enumerate(sidelobe_levels):
                 print("{}Current Side Lobe:{} {:.3f} dB out of {}".format(BLUE, RESET, sidelobe, sidelobe_levels))
                 for wi, width in enumerate(transition_widths):
