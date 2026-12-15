@@ -11,14 +11,17 @@ All patterns include the NEC element pattern at --colat.
 
 Usage:
     python3 beam_corrections.py PATTERN.npz OUTDIR FREQ_KHZ [options]
-    python3 beam_corrections.py PATTERN.npz OUTDIR --weights RESULTS.hdf5 [options]
+    python3 beam_corrections.py PATTERN.npz OUTDIR --weights RESULTS.hdf5 [-cjson] [options]
 
 Inputs
     PATTERN.npz  from reading_xnec2c.py: combined (data_<kHz>kHz keys) for several
                  frequencies, or split (data (181, 360) dB) for its one frequency; plus az, el
     FREQ_KHZ     kHz (10500 | 10500,12000 | start:stop:step); weights from cached_weights()
     --weights    batch_genetic_solver HDF5. FREQ_KHZ selects its frequency groups (default: all).
-                 Per frequency, --combo / --weights-index pick the weights (default: lowest penalty)
+                 Per frequency the default combination is the strictest one that met its spec (penalty 0):
+                 lowest ripple, then lowest sidelobe, then narrowest transition width; if none did, the
+                 lowest-penalty one. --combo NAME uses NAME at every frequency. --weights-index picks the
+                 row (default: lowest penalty within the combination)
 Outputs (OUTDIR), per frequency:
     El_Directivities_<kHz>kHz_<direction>deg_<window>.png   Tx, windowed Rx and the three products at the
                  sweep direction nearest the centre of beam --plot-direction
@@ -27,12 +30,18 @@ Outputs (OUTDIR), per frequency:
     El_Directivities_<kHz>kHz_<window>_RX_allbeams.png   D_t x D_r for every beam, steered to its nominal centre
     Adjusted_Beam_Directions_<kHz>kHz_<window>.png              nominal vs median direction
     stdout   corrected XCF and ACF steering angles per beam
+Outputs (OUTDIR) with -cjson (needs --weights), overwritten each run with this run's frequencies:
+    widebeam_cached_tx_phases.json   {"16": {"<kHz>": [phase deg per antenna]}}, readable by cached_weights()
+    widebeam_cached_adjusted_rx_beam_directions.json   {"16": {"<kHz>": {"acf": [...], "xcf": [...]}}}, per beam
+                 acf and xcf are each one steering angle shared by main and interferometer arrays: acf centres the
+                 main two-way beam |Rx*Tx|^2 (primary; power, velocity), xcf the main x intf beam (elevation)
 Receive window (--window): chebyshev<SLL> (Dolph-Chebyshev, SLL dB, e.g. chebyshev30), hamming40, none
 """
 # TODO: update above header with SDC default values
 
 import argparse
 import os
+import re
 import warnings
 
 import h5py
@@ -149,6 +158,47 @@ def cached_weights(num_antennas, freq_khz: int):
     return phases
 
 
+def weights_to_phase_deg(w, freq_khz):
+    """Phases (deg, list of float) that cached_weights() turns back into w: unwrapped, shifted by 360s to be >= 0."""
+    off = np.flatnonzero(np.abs(w) < 1e-6).tolist()
+    if off:
+        warnings.warn(f'antennas {off} have zero magnitude at {freq_khz} kHz; their phase (0 deg) is written '
+                      f'but they were off in the GA')
+    phi = np.rad2deg(np.unwrap(-np.angle(w)))  # minus: cached_weights() reads exp(-1j*phase)
+    if phi.min() < 0:
+        phi += 360 * np.ceil(-phi.min() / 360)
+    return [float(x) for x in np.round(phi, 4) + 0.0]  # + 0.0 turns -0.0 into 0.0
+
+
+def combo_spec(grp, name):
+    """(ripple, sidelobe, transition_width) of a combination group from its attributes or its name, else None."""
+    try:
+        return tuple(float(grp.attrs[k]) for k in ('ripple', 'sidelobe', 'transition_width'))
+    except KeyError:
+        num = r'(-?\d+(?:\.\d*)?)'
+        m = re.fullmatch(f'rip{num}_sl{num}_tw{num}', name)  # older files: rip<r>_sl<s>_tw<w>
+        return tuple(float(g) for g in m.groups()) if m else None
+
+
+def default_combo(freq_grp, combos, freq_khz):
+    """Strictest combination (ripple, sidelobe, transition width) that met its spec; else the lowest penalty."""
+    best = {k: float(np.min(freq_grp[k]['penalties'][:])) for k in combos}
+    met = []
+    for k in combos:
+        spec = combo_spec(freq_grp[k], k)
+        if spec is None:
+            warnings.warn(f'combination {k} at {freq_khz} kHz has no ripple/sidelobe/transition_width '
+                          f'attributes or parseable name; skipped')
+        elif best[k] <= 0:
+            met.append((spec, k))
+    if met:
+        return min(met)[1]
+    combo = min(combos, key=best.get)
+    warnings.warn(f'no combination reached penalty 0 at {freq_khz} kHz; using lowest-penalty combination '
+                  f'{combo} (penalty {best[combo]:.3f})')
+    return combo
+
+
 def load_weights(path, freq_khz, index=None, combo=None):
     """Load one set of complex transmit weights from a batch_genetic_solver HDF5 file.
 
@@ -168,8 +218,8 @@ def load_weights(path, freq_khz, index=None, combo=None):
     index : int, optional
         Row (trial) within the chosen combination. Default: lowest penalty.
     combo : str, optional
-        Combination sub-group, e.g. 'rip5.00_sl-20.0_tw5.0'. Default: the combination
-        containing the lowest penalty. Not valid for the legacy layout.
+        Combination sub-group, e.g. 'rip5.00_sl-20.0_tw5.0'. Default: default_combo(), the
+        strictest combination that met its spec. Not valid for the legacy layout.
 
     Returns
     -------
@@ -200,7 +250,7 @@ def load_weights(path, freq_khz, index=None, combo=None):
             if not combos:
                 raise KeyError(f"No combination groups under '{group}' in {path}")
             if combo is None:
-                combo = min(combos, key=lambda k: np.min(freq_grp[k]['penalties'][:]))
+                combo = default_combo(freq_grp, combos, target)
             elif combo not in freq_grp:
                 raise KeyError(f"Combination '{combo}' not in '{group}'; available: {combos}")
             source, label = freq_grp[combo], f'{group}/{combo}'
@@ -375,8 +425,12 @@ def parse_args():
     p.add_argument('--weights-index', type=int,
                    help='row index in the HDF5 group to use (default: row with lowest penalty)')
     p.add_argument('--combo',
-                   help='HDF5 combination sub-group to use, e.g. rip5.00_sl-20.0_tw5.0 '
-                        '(default: combination containing the lowest penalty)')
+                   help='HDF5 combination sub-group to use at every frequency, e.g. rip5.00_sl-20.0_tw5.0 '
+                        '(default: per frequency, the strictest combination that met its spec - lowest '
+                        'ripple, then sidelobe, then transition width - else the lowest-penalty one)')
+    p.add_argument('-cjson', '--create-json', dest='cjson', action='store_true',
+                   help='write widebeam_cached_tx_phases.json and '
+                        'widebeam_cached_adjusted_rx_beam_directions.json to OUTDIR (needs --weights)')
  
     # --- Array geometry ---
     p.add_argument('--spacing', type=float, default=15.24,
@@ -424,6 +478,8 @@ def parse_args():
     assert args.num_beams > 0, '--num-beams must be positive'
     if not 0 <= args.plot_direction < args.num_beams:
         p.error(f'--plot-direction must be a beam index in [0, {args.num_beams - 1}]')
+    if args.cjson and not args.weights:
+        p.error('-cjson needs --weights RESULTS.hdf5')
  
     # With --weights, freq_khz (if given) selects groups from the file, else every group is used.
     # Without --weights, freq_khz is required (cached_weights() is keyed by integer kHz).
@@ -472,11 +528,37 @@ def main():
                 cached_weights(NUM_ANTENNAS, freq_khz)
             except KeyError as e:
                 raise SystemExit(e.args[0])
+    elif args.combo:
+        with h5py.File(args.weights, 'r') as f:  # legacy flat groups are left to load_weights()
+            groups = {int(k): f[k] for k in f.keys() if k.isdigit()}
+            lacking = [k for k in args.freq_khz
+                       if 'complex_phases' not in groups[k] and args.combo not in groups[k]]
+        if lacking:
+            raise SystemExit(f"--combo {args.combo} not in {args.weights} for kHz: {lacking}")
+    if args.cjson and args.num_beams != 16:
+        warnings.warn(f'--num-beams is {args.num_beams}, not 16: the ACF/XCF lists in the JSON will have '
+                      f'{args.num_beams} entries')
 
     print(f'Frequencies [kHz]: {args.freq_khz}')
+    tx_phases, rx_dirs = {}, {}
     for freq_khz in args.freq_khz:
         print(f'\n======== {freq_khz / 1000:.3f} MHz ========')
-        process_frequency(args, freq_khz)
+        phases, acf, xcf = process_frequency(args, freq_khz)
+        if args.cjson:
+            tx_phases[str(freq_khz)] = phases
+            rx_dirs[str(freq_khz)] = {}
+            for name, values in (('acf', acf), ('xcf', xcf)):
+                if np.isnan(values).any():
+                    warnings.warn(f'{name.upper()} corrections at {freq_khz} kHz contain NaN; written as null')
+                rx_dirs[str(freq_khz)][name] = [None if np.isnan(v) else float(v) for v in values]
+
+    if args.cjson:
+        for filename, data in (('widebeam_cached_tx_phases.json', tx_phases),
+                               ('widebeam_cached_adjusted_rx_beam_directions.json', rx_dirs)):
+            path = os.path.join(args.outdir, filename)
+            with open(path, 'w') as fp:
+                json.dump({str(NUM_ANTENNAS): data}, fp, indent=4, allow_nan=False)
+            print(f'Saved {path}')
 
 
 def pattern_key(nec_data, freq_khz, path, n_freqs):
@@ -504,7 +586,10 @@ def pattern_key(nec_data, freq_khz, path, n_freqs):
 
 
 def process_frequency(args, freq_khz):
-    """Run the steering sweep for one frequency (int kHz): save its plots and print its corrections."""
+    """Run the steering sweep for one frequency (int kHz): save its plots and print its corrections.
+
+    Returns (tx phases in degrees as a list, or None without -cjson; ACF corrections; XCF corrections).
+    """
     freq = freq_khz * 1000.0      # convert kHz → Hz for array_factor calculations
     spacing = args.spacing
     angular_res = args.resolution
@@ -531,7 +616,7 @@ def process_frequency(args, freq_khz):
     # Load transmit weights for the main array
     # -----------------------------------------------------------------
     if args.weights:
-        # Load the best-penalty weights from the genetic-solver HDF5 output.
+        # Load the selected weights from the genetic-solver HDF5 output.
         main_weights = load_weights(args.weights, freq_khz, args.weights_index, args.combo)
     else:
         # Fall back to hard-coded weights if no file is provided.
@@ -699,6 +784,7 @@ def process_frequency(args, freq_khz):
                 lower_bound = int(np.ceil(width[2])[0])
                 upper_bound = int(np.floor(width[3])[0])
             else:
+                medians.append(np.nan)  # keep the row as [acf, intf, xcf]
                 continue  # not enough peaks to define a main lobe; skip this beam product
  
             # --- Median azimuth via empirical CDF ---
@@ -794,12 +880,30 @@ def process_frequency(args, freq_khz):
     # XCF correction: use the XCF column (index -1 = last) to find the steering
     # angle that makes the cross-beam centre land on each nominal direction.
     # np.interp inverts the correction curve: input = desired output, output = required input.
-    new_directions = np.round(np.interp(nominal_directions, pointing_diffs[:, -1], directions), decimals=1)
-    print(f'{freq_khz:05d} kHz XCFs: {new_directions}')
+    xcf_directions = invert_medians(pointing_diffs[:, -1], directions, nominal_directions, freq_khz, 'XCF')
+    print(f'{freq_khz:05d} kHz XCFs: {xcf_directions}')
  
     # ACF correction: same procedure using the main-array ACF column (index 0).
-    new_directions = np.round(np.interp(nominal_directions, pointing_diffs[:, 0], directions), decimals=1)
-    print(f'{freq_khz:05d} kHz ACFs: {new_directions}')
+    acf_directions = invert_medians(pointing_diffs[:, 0], directions, nominal_directions, freq_khz, 'ACF')
+    print(f'{freq_khz:05d} kHz ACFs: {acf_directions}')
+
+    phases = weights_to_phase_deg(main_weights, freq_khz) if args.cjson else None
+    return phases, acf_directions, xcf_directions
+
+
+def invert_medians(medians, directions, nominal_directions, freq_khz, name):
+    """Steering angles (0.1 deg) putting a product's median on each nominal direction; NaN medians are dropped."""
+    ok = ~np.isnan(medians)
+    dropped = int(np.count_nonzero(~ok))
+    if dropped > 0.1 * len(medians):
+        warnings.warn(f'{name}: no median for {dropped} of {len(medians)} sweep directions at {freq_khz} kHz')
+    if np.count_nonzero(ok) < 2:
+        warnings.warn(f'{name}: fewer than 2 medians at {freq_khz} kHz; its corrections are all NaN')
+        return np.full(len(nominal_directions), np.nan)
+    if np.any(np.diff(medians[ok]) <= 0):
+        warnings.warn(f'{name} medians at {freq_khz} kHz are not strictly increasing; '
+                      f'its corrections may be wrong')
+    return np.round(np.interp(nominal_directions, medians[ok], directions[ok]), decimals=1)
 
 if __name__ == '__main__':
     main()
