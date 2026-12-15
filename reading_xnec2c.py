@@ -21,6 +21,7 @@ cells = -99.99; az (360,); el (181,). The grid is rotated so boresight is at az 
         OUT is a file      : OUT if it ends in .npz, else OUT_<start>-<stop>kHz_step<step>kHz.npz
 Split files feed beam_corrections.py and single-frequency solver runs; combined files feed
 multi-frequency batch_genetic_solver.py runs.
+--plot also draws every written npz with plot_xnec2c.py's defaults (cuts, side view, az-el map, metrics).
 """
 import argparse
 import os
@@ -307,6 +308,7 @@ def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_x
     # Determine whether out_stem should be treated as a directory.
     is_dir = os.path.isdir(out_stem) or out_stem.endswith(os.sep)
 
+    paths = []
     for f in freqs:
         data = reorient(data_by_freq[f], boresight_phi, mirror)
 
@@ -326,6 +328,8 @@ def write_split(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_x
         np.savez(path, data=data, az=az, el=el, freqs=np.array([f], dtype=np.float64))
         _print_summary(path, f, data, az, el)
         report_symmetry(data)
+        paths.append(path)
+    return paths
 
 
 def write_combined(data_by_freq, out_stem, boresight_phi, mirror, prefix='reading_xnec2c_outfile_allfreqs_'):
@@ -376,6 +380,7 @@ def write_combined(data_by_freq, out_stem, boresight_phi, mirror, prefix='readin
         print(f"\n  {GREEN}{int(round(f*1000)):05d} kHz{RESET}  "
               f"min={data.min():.2f} dB  max={data.max():.2f} dB")
         report_symmetry(data)
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +520,12 @@ def parse_args():
              'gain_horiz, gain_vert, gain_rhcp, gain_lhcp.'
     )
 
+    # --- Plots ---
+    p.add_argument(
+        '--plot', action='store_true',
+        help='After writing, plot every .npz with plot_xnec2c.py defaults (figures next to each file).'
+    )
+
     # --- Performance ---
     p.add_argument(
         '--chunk-rows', type=int, default=CHUNK_ROWS,
@@ -630,11 +641,16 @@ def main():
     # Reorient and write output.
     # ------------------------------------------------------------------
     if args.mode == 'split':
-        write_split(all_data, args.out, args.boresight_phi, args.mirror,
+        written = write_split(all_data, args.out, args.boresight_phi, args.mirror,
                             prefix=args.prefix)
     else:
         # Default: --combined
-        write_combined(all_data, args.out, args.boresight_phi, args.mirror, prefix=args.prefix)
+        written = [write_combined(all_data, args.out, args.boresight_phi, args.mirror, prefix=args.prefix)]
+
+    if args.plot:
+        import plot_xnec2c  # imported here so plain conversions never load matplotlib or LaTeX
+        for path in written:
+            plot_xnec2c.plot_npz(path)
 
 
 if __name__ == "__main__":
