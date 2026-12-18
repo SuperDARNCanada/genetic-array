@@ -30,10 +30,59 @@ The top-level groups for this file are the frequencies in kHz that have been opt
 * **grid**: The azimuthal grid accompanying **array_factor**, in degrees, with shape `[num_points]`.
 * **trial_seeds**: The `GeneticSolver` seed of each trial, with shape `[num_trials]`. Passing one as `seed=` (with the same inputs) reproduces that trial.
 
+The file's root attributes record the run's settings: `antenna_pattern`, `freqs_khz` and the sweep lists `ripples`, `sidelobes`, `transition_widths` (in run order), `left_bound`, `right_bound`, `antennas_down`, `num_antennas`, `resolution`, `spacing`, `elevation`, `pattern_colatitude`, `symmetric`, `pop_size`, `num_trials` and `seed`. Together with the pattern file they are everything needed to grade the run (`stats_genetic_array.py`) or repeat it exactly.
+
 Runs are reproducible: pass `--seed INT` to `batch_genetic_solver.py`. Without it a random seed is drawn and printed. Either way it is stored as the `seed` attribute of each frequency group, and rerunning with that seed and the same arguments gives identical results.
 
 
 ![scoring criteria](example_plots/genetic_criteria.png)
+
+
+## Grading results and tuning re-runs
+
+`stats_genetic_array.py` grades one solution per frequency (the flattest trial that meets its own sidelobe ceiling) against target ripple, sidelobe and transition width:
+```bash
+python3 stats_genetic_array.py RESULTS.hdf5 [RESULTS_v1.hdf5 ...]
+```
+Several files (e.g. a re-run `_v1`) are pooled per frequency. Targets default to the tightest values in the files. It prints a summary of how far off each constraint is, the contiguous bands of frequencies that don't conform, and a re-run hint for each band. It also writes `<stem>_stats.csv` (one row per frequency) and `<stem>_stats.png`. Run it with `-h` for the options.
+
+### Why conformity changes with frequency
+
+With the defaults (N = 16 antennas, spacing d = 15.24 m, FOV edge ±25.92°) and u = sin(az):
+
+* **Sidelobe floor above about 13.7 MHz.** With uniform spacing the array factor repeats every λ/d in u. When λ/d < 1 + sin|edge|, a copy of the wide beam enters visible space from endfire, which happens above f_crit = c / (d · (1 + sin|edge|)) ≈ 13.7 MHz. As frequency rises the copy moves toward the FOV: it is visible from about 75° at 14 MHz, 52° at 16 MHz, 41° at 18 MHz and 33° at 20 MHz. Phase-only weights can't remove it; only the element pattern attenuates it. So above f_crit there is a sidelobe floor, and sidelobes appear to grow with frequency.
+* **Ripple tends to improve with frequency.** The beamwidth λ/(N·d) shrinks, so more resolution cells fit across the FOV: about 7 at 10 MHz and 14 at 20 MHz.
+* **The natural roll-off at the FOV edge is about one beamwidth**, λ / (N·d·cos(edge)) radians: about 7.8° at 10 MHz and 3.9° at 20 MHz.
+
+### Settings ranked by impact (priority: a flatter passband)
+
+| Rank | Setting | When to change it | Effect |
+|---|---|---|---|
+| 1 | `--side-lobes` | Loosen above ~13.7 MHz (f_crit) | Biggest effect: flatter ripple at high frequencies; sidelobes no worse than the physical floor |
+| 2 | `--transition-width` | Match to frequency: ~8° below 12 MHz, 4–5° above | Tight at low frequencies hurts both sidelobes and ripple; loose at high frequencies wastes what the array can do |
+| 3 | `--ripple` | Always: a fine list, tightest first (e.g. `1,1.5,2,3`) | Finds the flattest level that works |
+| 4 | `--pop-size`, `--num-trials` | Only where few trials reach penalty 0 | Better search, not better physics |
+| 5 | `--left-bound`, `--right-bound` | Only if coverage can be traded | Narrowing pushes the repeated beam out |
+| 6 | `--resolution` | Rarely | Mostly run time and plot smoothness |
+| 7 | (known limitation) | – | The GA's penalty grid is evenly spaced in degrees, which adds to rank 1 |
+
+1. **`--side-lobes`.** The penalty adds up the squared excess over every grid point. If the ceiling can't be reached because of the repeated beam, that region dominates the penalty, and the GA gives up passband flatness to reduce it slightly. Set the ceiling near what the element pattern allows there (e.g. −10 to −12 dB), and run bands above and below f_crit as separate batches.
+2. **`--transition-width`.** Use about one beamwidth (see above). Too tight at low frequencies and the GA can't meet the sidelobe ceiling without bending the passband. Too loose at high frequencies and the GA is asked for less than the array can achieve.
+3. **`--ripple`.** Each extra value adds one more set of combinations to the run. The solver currently runs every combination (its early stop after a penalty-0 combo is commented out), and the stats script picks the flattest sidelobe-compliant trial whatever the order. Listing the tightest first keeps the flattest result first if that early stop is turned back on.
+4. **`--pop-size` / `--num-trials`.** These improve the search, not the physical limits. Raise them (e.g. ×2) only where few trials reach penalty 0; the CSV's `trials_zero / trials_run` shows where.
+5. **`--left-bound` / `--right-bound`.** Keeping the repeated beam fully out of visible space needs sin|edge| < λ/d − 1: about ±18° at 15 MHz, and not possible at all once d/λ ≥ 1 (about 19.7 MHz). This is a coverage trade-off, not a tuning knob.
+6. **`--resolution`.** Little effect on conformity.
+7. **Known limitation.** The GA's penalty grid (`--resolution`) is evenly spaced in degrees, so it packs extra points near endfire, where the repeated beam is. The source paper samples evenly in sin(az). This gives the repeated beam even more weight in the penalty, which adds to rank 1.
+
+### Using it with the stats output
+
+Example (made-up numbers):
+* The report shows a ripple problem band at 15.0–17.0 MHz, median 3.5 dB, with sidelobes about 4 dB over a −15 dB target.
+* That band is above f_crit, so first loosen `--side-lobes` for it alone, e.g. `--side-lobes=-12,-10`.
+* Then use a fine ascending ripple list, `--ripple 1,1.5,2,3`, and match the width to frequency, `--transition-width 4,5`.
+* Rerun only 15000:17000:100 into the same output directory, then grade the original and the `_v1` file together.
+
+The printed hints are simple rules. They don't yet account for the sidelobe floor above f_crit, so for bands above about 13.7 MHz apply rank 1 by hand.
 
 
 ## Workflow for generating a wide-beam configuration

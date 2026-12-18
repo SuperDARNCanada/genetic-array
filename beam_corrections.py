@@ -159,14 +159,21 @@ def cached_weights(num_antennas, freq_khz: int):
 
 
 def weights_to_phase_deg(w, freq_khz):
-    """Phases (deg, list of float) that cached_weights() turns back into w: unwrapped, shifted by 360s to be >= 0."""
+    """Phases (deg, list of float) of w: +angle, unwrapped, antenna 0 at 0, negatives raised by 360s per antenna.
+
+    Same sign as the HDF5 phases_deg dataset; for mirror-symmetric w this is conj(w), which gives the same beam.
+    """
     off = np.flatnonzero(np.abs(w) < 1e-6).tolist()
     if off:
         warnings.warn(f'antennas {off} have zero magnitude at {freq_khz} kHz; their phase (0 deg) is written '
                       f'but they were off in the GA')
-    phi = np.rad2deg(np.unwrap(-np.angle(w)))  # minus: cached_weights() reads exp(-1j*phase)
-    if phi.min() < 0:
-        phi += 360 * np.ceil(-phi.min() / 360)
+    phi = np.rad2deg(np.unwrap(np.angle(w)))  # +angle: same sign as the HDF5 phases_deg dataset
+    phi -= phi[0]  # antenna 0 = 0 (a common offset doesn't change the beam)
+    phi[np.abs(phi) < 1e-6] = 0.0  # snap float residue (e.g. -1e-13) to 0 before the negative check
+    neg = phi < 0
+    phi[neg] += 360 * np.ceil(-phi[neg] / 360)  # fix negatives one antenna at a time: same weight, edges untouched
+    if abs(phi[-1]) > 1e-6:
+        warnings.warn(f'antenna 15 phase is {phi[-1]:.4f} deg, not 0, at {freq_khz} kHz: weights are not symmetric')
     return [float(x) for x in np.round(phi, 4) + 0.0]  # + 0.0 turns -0.0 into 0.0
 
 

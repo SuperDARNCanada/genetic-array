@@ -3,8 +3,9 @@
 Follows Boeringer, Werner & Machuga (2005): tournament selection, fractional crossover, uniform
 mutation (Eq. 7, ranges per Eq. 9), and a supervisor that adapts mutation rate, mutation range and
 crossover count every 8 iterations (§III-E, Table I). Runs are reproducible from a seed.
-Deliberate deviations: the cost is in dB (not linear magnitude, Eq. 5), on a grid even in degrees
-(not sin θ, Eq. 6), and the stop rule differs (see GeneticSolver.find_weights).
+Deliberate deviations: the cost is in dB (not linear magnitude, Eq. 5) and the stop rule differs
+(see GeneticSolver.find_weights). The cost is sampled on whatever `angles` grid the caller passes;
+batch_genetic_solver.py passes one even in sin θ, as in Eq. 6.
 Review notes and status: docs/genetic_solver_review.md.
 """
 import copy
@@ -345,8 +346,8 @@ class GeneticSolver:
     def penalty(self, ff_pattern):
         """Return (n,) penalties: sum of squared dB excursions above the upper / below the lower mask.
 
-        Deliberate deviation from Eq. 5-6: excursions are in dB (not linear magnitude) and the grid is
-        `angles`, even in degrees (not sin θ).
+        Deliberate deviation from Eq. 5: excursions are in dB (not linear magnitude). The sum runs
+        over `angles`, as given by the caller.
         """
         penalties = np.zeros(ff_pattern.shape[0])
         for i in range(ff_pattern.shape[0]):

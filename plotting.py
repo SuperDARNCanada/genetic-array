@@ -319,126 +319,11 @@ def plot_trials(weights,
                 )
             gain_handles.append(ref_line)
 
-        # Configure polar orientation
-        ax_polar.set_theta_zero_location('E')
-        ax_polar.set_theta_direction(1)
-
-        # Display only the northern 180 degrees
-        ax_polar.set_thetamin(0)
-        ax_polar.set_thetamax(180)
-
-        # Configure radial axis
-        ax_polar.set_ylim(y_floor, y_roof)
-
-        radial_ticks = np.arange(
-            y_roof,
-            y_floor,
-            -20
-        )
-
-        ax_polar.set_yticks(radial_ticks)
-        ax_polar.set_yticklabels([
-            f'{tick:.0f} dB'
-            for tick in radial_ticks
-        ])
-
-        # Configure angular ticks
-        ax_polar.set_thetagrids(
-            np.arange(0, 181, 30)
-        )
-
-        # Add FOV boundaries
-        if vlines is not None:
-            for vline in vlines:
-                ax_polar.plot(
-                    [np.deg2rad(vline) + np.pi/2, np.deg2rad(vline) + np.pi/2],
-                    [y_roof, y_floor],
-                    color='black',
-                    linestyle='--',
-                    linewidth=1
-                )
-
-                # Mirrored FOV boundary
-                ax_polar.plot(
-                    [-np.deg2rad(vline) + np.pi/2, -np.deg2rad(vline) + np.pi/2],
-                    [y_floor, y_roof],
-                    color='black',
-                    linestyle='--',
-                    linewidth=1
-                )
-
-        region_handles = [] # list for handling legend entrees
-
-        # Create a shaded region for the ripple if requested
-        if show_ripple and ripple is not None:
-            gain_axis_edges = [np.max(gains), np.max(gains) - ripple]
-            if np.min(angles) == 0:
-                az_axis_edges = [vlines[0] + 90, -vlines[0] + 90]
-            else:
-                az_axis_edges = [vlines[0] + 90, vlines[1] + 90]
-            az_arc = np.linspace(az_axis_edges[0], az_axis_edges[1], 100)
-            ripple_patch = ax_polar.fill_between(np.deg2rad(az_arc), gain_axis_edges[0], gain_axis_edges[1], color='green', alpha=0.3, label='Ripple')
-            region_handles.append(ripple_patch) # add legend entree
-
-        # Create a shaded region for the transition width if requested
-        if show_transition_width and transition_width is not None:
-            az_start = vlines[0] + 90
-            if np.min(angles) == 0:
-                az_end = vlines[0] + transition_width + 90
-                fov_width = 2 * vlines[0]
-            else:
-                az_end = vlines[1] + transition_width + 90
-                fov_width = vlines[0] - vlines[1]
-
-            # Left/first side
-            tw_patch = ax_polar.axvspan(
-                np.deg2rad(az_start),
-                np.deg2rad(az_end),
-                color='lightgray',
-                alpha=0.3,
-                zorder=0,
-                label='Transition Width'
-            )
-            region_handles.append(tw_patch) # add legend entree
-
-            # Right/mirrored side across 90° (boresight)
-            ax_polar.axvspan(
-                np.deg2rad(az_start - fov_width),
-                np.deg2rad(az_end - fov_width - 2 * transition_width),
-                color='lightgray',
-                alpha=0.3,
-                zorder=0
-            )
-
-        # Create a shaded region for the side lobe if requested
-        # Note side lobe level is max of gain plus the sidelobe level (which is negative)
-        if show_side_lobes and sidelobe is not None:
-            gain_axis_edges = [y_roof, np.max(gains) + sidelobe]
-
-            # Positive/right-side sidelobe arc (from end of transition width to pattern edge)
-            az_start = vlines[0] + transition_width + 90
-            az_end = np.max(angles) + 90
-            az_arc = np.linspace(az_start, az_end, 100)
-
-            sidelobe_patch = ax_polar.fill_between(
-                np.deg2rad(az_arc),
-                gain_axis_edges[0],
-                gain_axis_edges[1],
-                color='blue',
-                alpha=0.3,
-                label='Sidelobe'
-            )
-            region_handles.append(sidelobe_patch) # add legend entree
-
-            # Mirror across 90° boresight (180 - az_arc)
-            ax_polar.fill_between(
-                np.deg2rad(180 - az_arc),
-                gain_axis_edges[0],
-                gain_axis_edges[1],
-                color='blue',
-                alpha=0.3
-            )
-
+        _setup_polar_axes(ax_polar, y_floor, y_roof)
+        region_handles = _draw_polar_fov_and_regions(
+            ax_polar, angles, vlines, y_floor, y_roof, np.max(gains),
+            ripple, sidelobe, transition_width,
+            show_ripple, show_side_lobes, show_transition_width)
 
         # Formatting
         ax_polar.set_title(
@@ -493,3 +378,149 @@ def plot_trials(weights,
 
         plt.close(fig_polar)
 
+
+def _setup_polar_axes(ax, y_floor, y_roof):
+    """Northern half-plane polar axes (boresight up), radial gain ticks every 20 dB down from y_roof."""
+    ax.set_theta_zero_location('E')
+    ax.set_theta_direction(1)
+    # Display only the northern 180 degrees
+    ax.set_thetamin(0)
+    ax.set_thetamax(180)
+    ax.set_ylim(y_floor, y_roof)
+    radial_ticks = np.arange(y_roof, y_floor, -20)
+    ax.set_yticks(radial_ticks)
+    ax.set_yticklabels([f'{tick:.0f} dB' for tick in radial_ticks])
+    ax.set_thetagrids(np.arange(0, 181, 30))
+
+
+def _draw_polar_fov_and_regions(ax, angles, vlines, y_floor, y_roof, peak,
+                                ripple, sidelobe, transition_width,
+                                show_ripple, show_side_lobes, show_transition_width):
+    """Draw dashed FOV boundaries and the requested ripple/transition/sidelobe regions on a polar axis.
+
+    Angles are azimuths in degrees (plotted at az + 90 so boresight is up); peak is the gain the ripple
+    and sidelobe levels are measured from. Returns the region patches for a legend.
+    """
+    # Add FOV boundaries (and their mirror images across boresight)
+    if vlines is not None:
+        for vline in vlines:
+            for theta in (np.deg2rad(vline) + np.pi/2, -np.deg2rad(vline) + np.pi/2):
+                ax.plot([theta, theta], [y_floor, y_roof], color='black', linestyle='--', linewidth=1)
+
+    region_handles = []  # list for handling legend entrees
+
+    # Create a shaded region for the ripple if requested
+    if show_ripple and ripple is not None:
+        gain_axis_edges = [peak, peak - ripple]
+        if np.min(angles) == 0:
+            az_axis_edges = [vlines[0] + 90, -vlines[0] + 90]
+        else:
+            az_axis_edges = [vlines[0] + 90, vlines[1] + 90]
+        az_arc = np.linspace(az_axis_edges[0], az_axis_edges[1], 100)
+        ripple_patch = ax.fill_between(np.deg2rad(az_arc), gain_axis_edges[0], gain_axis_edges[1],
+                                       color='green', alpha=0.3, label='Ripple')
+        region_handles.append(ripple_patch)
+
+    # Create a shaded region for the transition width if requested
+    if show_transition_width and transition_width is not None:
+        az_start = vlines[0] + 90
+        if np.min(angles) == 0:
+            az_end = vlines[0] + transition_width + 90
+            fov_width = 2 * vlines[0]
+        else:
+            az_end = vlines[1] + transition_width + 90
+            fov_width = vlines[0] - vlines[1]
+
+        # Left/first side
+        tw_patch = ax.axvspan(np.deg2rad(az_start), np.deg2rad(az_end),
+                              color='lightgray', alpha=0.3, zorder=0, label='Transition Width')
+        region_handles.append(tw_patch)
+
+        # Right/mirrored side across 90 deg (boresight)
+        ax.axvspan(np.deg2rad(az_start - fov_width),
+                   np.deg2rad(az_end - fov_width - 2 * transition_width),
+                   color='lightgray', alpha=0.3, zorder=0)
+
+    # Create a shaded region for the side lobe if requested
+    # Note side lobe level is max of gain plus the sidelobe level (which is negative)
+    if show_side_lobes and sidelobe is not None:
+        gain_axis_edges = [y_roof, peak + sidelobe]
+
+        # Positive/right-side sidelobe arc (from end of transition width to pattern edge)
+        az_start = vlines[0] + transition_width + 90
+        az_end = np.max(angles) + 90
+        az_arc = np.linspace(az_start, az_end, 100)
+        sidelobe_patch = ax.fill_between(np.deg2rad(az_arc), gain_axis_edges[0], gain_axis_edges[1],
+                                         color='blue', alpha=0.3, label='Sidelobe')
+        region_handles.append(sidelobe_patch)
+
+        # Mirror across 90 deg boresight (180 - az_arc)
+        ax.fill_between(np.deg2rad(180 - az_arc), gain_axis_edges[0], gain_axis_edges[1],
+                        color='blue', alpha=0.3)
+
+    return region_handles
+
+
+def plot_allfreqs_polar(freqs, gains, angles, title, filename,
+                        ripple=None,
+                        sidelobe=None,
+                        transition_width=None,
+                        show_regions=False,
+                        vlines=None):
+    """Polar plot of one weight solution's gain at every frequency, coloured by frequency.
+
+    Parameters
+    ----------
+    freqs: list of float
+        Frequencies in Hz, one per gain pattern.
+    gains: list of np.array
+        Gain (dB) at each frequency; each array matches 'angles'.
+    angles: np.array
+        Azimuths in degrees from boresight. A 0..90 grid is mirrored onto the other half.
+    title: str
+        Title of the plot.
+    filename: str
+        Name of file to save plot as.
+    ripple, sidelobe, transition_width: float
+        Constraints the solution was optimized for (dB, dB, degrees); used for the shaded regions.
+    show_regions: bool
+        If True, shade the ripple, transition width and sidelobe regions (measured from the peak gain
+        over all frequencies).
+    vlines: tuple of float
+        FOV boundaries in degrees, drawn as dashed lines.
+    """
+    fig, ax = plt.subplots(figsize=(10, 8), subplot_kw={'projection': 'polar'})
+
+    pad = 2
+    y_floor = np.floor((np.min(gains) - pad) / 5) * 5
+    y_roof = np.ceil((np.max(gains) + pad) / 5) * 5
+
+    angles_rad = np.deg2rad(angles)
+    mirror = np.min(angles) == 0  # half-plane grid: mirror onto the other side of boresight
+    freqs_mhz = np.asarray(freqs) * 1e-6
+    norm = plt.Normalize(freqs_mhz.min(), freqs_mhz.max())
+    cmap = plt.cm.viridis
+    for f, g in zip(freqs_mhz, gains):
+        c = cmap(norm(f))
+        r = np.clip(g, y_floor, None)  # keep deep nulls from drawing through the centre
+        ax.plot(angles_rad + np.pi/2, r, color=c, linewidth=1)
+        if mirror:
+            ax.plot(-angles_rad + np.pi/2, r, color=c, linewidth=1)
+
+    _setup_polar_axes(ax, y_floor, y_roof)
+    region_handles = _draw_polar_fov_and_regions(
+        ax, angles, vlines, y_floor, y_roof, np.max(gains),
+        ripple, sidelobe, transition_width,
+        show_regions, show_regions, show_regions)
+
+    fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=ax, label='Frequency (MHz)',
+                 orientation='horizontal', shrink=0.6, pad=-0.2)  # half-plane leaves the axes' lower half empty
+    ax.set_title(title, pad=25)
+    ax.grid(True)
+
+    extra_artists = []
+    if region_handles:
+        extra_artists.append(ax.legend(handles=region_handles, loc='upper right', title='Regions'))
+
+    plt.savefig(filename, bbox_inches='tight', bbox_extra_artists=extra_artists, dpi=300)
+    plt.close(fig)

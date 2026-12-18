@@ -15,8 +15,15 @@ Output (OUTDIR)
         complex_phases, phases_deg, antenna_mags (n_trials, 16); penalties (n_trials,);
         array_factor (n_trials, n_az) dB; grid (n_az,) deg; trial_seeds (n_trials,); attrs ripple,
         sidelobe, transition_width, fov_width, best_trial; frequency group attr seed (--seed).
+        Root attrs hold the run's settings (FOV bounds, antennas down, sweep lists, seed, ...;
+        see save_results_to_hdf5), so stats_genetic_array.py can grade and re-run without guessing.
         Saved after each frequency.
     Genetic_Solutions_*.png per combination and a per-frequency summary.
+
+Grids: the GA penalty is sampled evenly in u = sin(az) (Boeringer et al. 2005, eq. 6), spacing
+--resolution at boresight; saved and plotted patterns use an even --resolution degree grid.
+Penalties are therefore not comparable with runs made before the GA grid moved to u; 0 still
+means the mask is met on the GA grid.
 """
 import os
 import re
@@ -26,7 +33,7 @@ import argparse
 import h5py
 
 from genetic_solver import GeneticSolver
-from plotting import plot_trials
+from plotting import plot_trials, plot_allfreqs_polar
 import array_factor
 
 # Colors for pretty printing output
@@ -35,6 +42,8 @@ GREEN = "\033[92m"
 YELLOW = "\033[93m"
 BLUE = "\033[94m"
 RESET = "\033[0m"
+
+PATTERN_COLATITUDE = 70     # deg; antenna-pattern row used (20 deg elevation)
 
 
 def freq_to_khz(freq_hz: float) -> int:
@@ -125,7 +134,8 @@ def _write_dataset(group, name, data, description, units):
     ds.attrs["units"] = units
 
 
-def save_results_to_hdf5(outfile: str, records: list, fov_width: float, seed: int) -> None:
+def save_results_to_hdf5(outfile: str, records: list, fov_width: float, seed: int,
+                         run_info: dict = None) -> None:
     """Append solver results to an HDF5 file (layout: /<freq kHz>/<combo>/<datasets>).
 
     Parameters
@@ -140,8 +150,13 @@ def save_results_to_hdf5(outfile: str, records: list, fov_width: float, seed: in
         FOV width in degrees, stored as an attribute on each combination group.
     seed : int
         Base seed of the run (--seed), stored as an attribute on each frequency group.
+    run_info : dict, optional
+        Run-level settings, written as root attributes (see run_settings). Rewritten on every call
+        with the same values, so a file cut short by a crash still has them.
     """
     with h5py.File(outfile, "a") as f:
+        if run_info:
+            f.attrs.update(run_info)
         for rec in records:
             freq_grp = f.require_group(f"{freq_to_khz(rec['freq']):05d}")
             freq_grp.attrs["freq_hz"] = rec["freq"]
@@ -173,6 +188,44 @@ def save_results_to_hdf5(outfile: str, records: list, fov_width: float, seed: in
             _write_dataset(g, "trial_seeds", np.asarray(rec["trial_seeds"], dtype=np.uint64),
                            "GeneticSolver seed per trial; pass as seed= to reproduce that trial.",
                            "Dimensionless")
+
+
+def run_settings(args, freqs, ripples, sidelobe_levels, transition_widths, left_bound, right_bound,
+                 bad_antennas, num_antennas, elevation, symmetric, population_size, num_trials) -> dict:
+    """Root attributes describing a run: everything needed to grade it or rerun it exactly.
+
+    Trial seeds come from SeedSequence([seed, frequency index, combination index, trial]), so an exact
+    rerun needs the same seed, frequency list (freqs_khz) and sweep lists (ripples, sidelobes,
+    transition_widths), in the same order, plus the same pattern file and solver settings.
+
+    Returns
+    -------
+    dict
+        antenna_pattern (str, as given), freqs_khz (int array, run order), ripples / sidelobes (dB) and
+        transition_widths (deg) (float arrays, sweep order), left_bound / right_bound (deg),
+        antennas_down (int array, may be empty), num_antennas, resolution (deg), spacing (m),
+        elevation (deg, array-factor elevation), pattern_colatitude (deg, pattern cut used),
+        symmetric (bool, 0..90 grid and doubled penalties), pop_size, num_trials, seed.
+    """
+    return {
+        "antenna_pattern": str(args.antenna_pattern),
+        "freqs_khz": np.array([freq_to_khz(f) for f in freqs], dtype=np.int64),
+        "ripples": np.array(ripples, dtype=np.float64),
+        "sidelobes": np.array(sidelobe_levels, dtype=np.float64),
+        "transition_widths": np.array(transition_widths, dtype=np.float64),
+        "left_bound": float(left_bound),
+        "right_bound": float(right_bound),
+        "antennas_down": np.array(bad_antennas, dtype=np.int64),
+        "num_antennas": int(num_antennas),
+        "resolution": float(args.resolution),
+        "spacing": float(args.spacing),
+        "elevation": float(elevation),
+        "pattern_colatitude": PATTERN_COLATITUDE,
+        "symmetric": bool(symmetric),
+        "pop_size": int(population_size),
+        "num_trials": int(num_trials),
+        "seed": int(args.seed),
+    }
 
 
 def inspect_h5(filepath):
@@ -286,9 +339,8 @@ def parser():
     parser.add_argument('--seed', type=int, help='base seed for reproducible runs (default: random, printed)', default=None)
 
     # Add optional arguments for plotting
-    parser.add_argument('-psr', '--plot-show-ripple', action="store_true", help='show ripple in gain plots')
-    parser.add_argument('-pss', '--plot-show-side-lobes', action="store_true", help='show side lobes in gain plots')
-    parser.add_argument('-pst', '--plot-show-transition-width', action="store_true", help='show transition width in gain plots')
+    parser.add_argument('-psr', '--plot-show-regions', action="store_true",
+                        help='shade the ripple, side lobe and transition width regions in gain plots')
     parser.add_argument('-psw', '--plot-show-phase-wrapping', action="store_true", help='show phase wrapping in phase plots')
     parser.add_argument('-psp', '--plot-show-polar', action="store_true", help='show a polar plot of gain and angle')
     parser.add_argument('-pk', '--plot-kinsey', action="store_true", help='overlay Kinsey (1997) analytic beam-spoiling weights for comparison')
@@ -345,14 +397,18 @@ def main():
     # Position of each antenna along y-axis
     antenna_positions = array_factor.default_antenna_positions(num_antennas, antenna_spacing)
 
-    # Arrays of spherical coordinate points
+    # Arrays of spherical coordinate points; azimuths is the output (saved/plotted) grid
     els = np.array([elevation])
+    du = np.deg2rad(angular_res)
     if symmetric:
         azimuths = np.arange(0, 90, angular_res)
+        u = np.linspace(0, 1, int(round(1 / du)) + 1)
         vlines = (right_bound,)
     else:
         azimuths = np.arange(-90, 90, angular_res)
+        u = np.linspace(-1, 1, int(round(2 / du)) + 1)
         vlines = (left_bound, right_bound)
+    ga_azimuths = np.rad2deg(np.arcsin(u))   # GA penalty grid, even in u = sin(az) as in Boeringer eq. 6
     passband = (left_bound, right_bound)
 
     def add_configuration(w, label):
@@ -414,6 +470,11 @@ def main():
     if args.seed is None:
         args.seed = np.random.SeedSequence().entropy % 2 ** 63   # fits an HDF5 int64 attribute
     print("{}Seed: {}{}".format(GREEN,RESET,args.seed))
+    run_info = run_settings(args, freqs, ripples, sidelobe_levels, transition_widths, left_bound, right_bound,
+                            bad_antennas, num_antennas, elevation, symmetric, population_size, num_trials)
+
+    # Best-trial gain of each (ripple, sidelobe, width) combination at every frequency, for the all-frequency plots
+    allfreq_best = {}   # (ripple, sidelobe, width) -> ([freq, ...], [gain, ...])
 
     for fi, freq in enumerate(freqs):
         print("{}{}======== Current Frequency:{} {:.3f} MHz {}========{}".format("\n",RED, RESET,freq * 1e-6,RED,RESET))
@@ -422,10 +483,10 @@ def main():
         key = f"data_{freq_to_khz(freq):05d}kHz"
         if key not in el_factor.files:
             key = "data"
-        interp_data = np.interp(azimuths, el_factor['az'] - 90,
-                                el_factor[key][70])  # 70 is the colatitude, in degrees
-        interp_data -= interp_data.max()
-        interp_data = np.power(10, interp_data / 20)
+        cut = el_factor[key][PATTERN_COLATITUDE]
+        # Both grids share the full cut's max as reference; the GA and stats re-normalize each pattern anyway
+        interp_data = np.power(10, (np.interp(azimuths, el_factor['az'] - 90, cut) - cut.max()) / 20)
+        ga_interp_data = np.power(10, (np.interp(ga_azimuths, el_factor['az'] - 90, cut) - cut.max()) / 20)
 
         # kinsey method overlay, only calculate once per frequency
         kinsey_w = kinsey_gain = None
@@ -470,9 +531,9 @@ def main():
                             sidelobe,
                             passband,
                             width,
-                            azimuths,
+                            ga_azimuths,
                             population_size,
-                            element_factor=interp_data,
+                            element_factor=ga_interp_data,
                             bad_antennas=bad_antennas,
                             seed=trial_seeds[-1]
                         )
@@ -504,6 +565,10 @@ def main():
 
                     gains = [af[i, 0, :] for i in range(af.shape[0])]
 
+                    combo_freqs, combo_gains = allfreq_best.setdefault((ripple, sidelobe, width), ([], []))
+                    combo_freqs.append(freq)
+                    combo_gains.append(gains[best_penalty_idx])
+
                     records.append({
                         "freq": freq,
                         "ripple": ripple,
@@ -523,9 +588,9 @@ def main():
 
                     plot_trials(weights, gains, azimuths, title, filename,
                                 ripple, sidelobe, width,
-                                show_ripple=args.plot_show_ripple,
-                                show_side_lobes=args.plot_show_side_lobes,
-                                show_transition_width=args.plot_show_transition_width,
+                                show_ripple=args.plot_show_regions,
+                                show_side_lobes=args.plot_show_regions,
+                                show_transition_width=args.plot_show_regions,
                                 show_phase_wrapping=args.plot_show_phase_wrapping,
                                 show_polar=args.plot_show_polar,
                                 vlines=vlines,
@@ -554,9 +619,9 @@ def main():
         filename = os.path.join(out_dir, f'Genetic_Solutions_{freq_to_khz(freq):05d}kHz_{num_antennas}antennas.png')
         plot_trials(best_weights, gains, azimuths, title, filename,
                                         ripple, sidelobe, width,
-                                        show_ripple=args.plot_show_ripple,
-                                        show_side_lobes=args.plot_show_side_lobes,
-                                        show_transition_width=args.plot_show_transition_width,
+                                        show_ripple=args.plot_show_regions,
+                                        show_side_lobes=args.plot_show_regions,
+                                        show_transition_width=args.plot_show_regions,
                                         show_phase_wrapping=args.plot_show_phase_wrapping,
                                         show_polar=args.plot_show_polar,
                                         vlines=vlines,
@@ -568,8 +633,24 @@ def main():
         # ------------------------------------------------------------
         # Save this frequency's results (per-frequency saves keep finished work if a long run dies)
         # ------------------------------------------------------------
-        save_results_to_hdf5(outfile, records, right_bound - left_bound, args.seed)
+        save_results_to_hdf5(outfile, records, right_bound - left_bound, args.seed, run_info)
         print(f"{GREEN}Saved {len(records)} combination(s) for {freq_to_khz(freq):05d} kHz to:{RESET} {outfile}")
+
+    # ------------------------------------------------------------
+    # All frequencies on one polar plot, one figure per combination's best iteration
+    # ------------------------------------------------------------
+    if len(freqs) > 1:
+        for (ripple, sidelobe, width), (combo_freqs, combo_gains) in allfreq_best.items():
+            title = '{:.3f}-{:.3f} MHz, {:.1f}dB Ripple, {:.1f}dB Peak Sidelobe, {:.1f} degree Transition Width, ' \
+                    '{} Antennas'.format(min(combo_freqs) * 1e-6, max(combo_freqs) * 1e-6, ripple, sidelobe, width,
+                                         num_antennas)
+            filename = os.path.join(out_dir, f'Genetic_Solutions_allfreqs_{ripple:.1f}ripple_{sidelobe:.1f}sidelobe_'
+                                             f'{width:.1f}width_{num_antennas}antennas_polar_plot.png')
+            plot_allfreqs_polar(combo_freqs, combo_gains, azimuths, title, filename,
+                                ripple, sidelobe, width,
+                                show_regions=args.plot_show_regions,
+                                vlines=vlines)
+            print(f"{GREEN}Saved all-frequency polar plot:{RESET} {filename}")
 
     # If the user requested to inspect the HDF5 file, print its contents
     if args.inspect_h5:
